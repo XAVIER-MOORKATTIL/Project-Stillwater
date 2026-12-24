@@ -28,7 +28,8 @@ it('Ed25519 signing and verification with signature tampering', async () => {
         { name: 'Ed25519' },
         true,
         ['sign', 'verify']
-    ) as unknown as CryptoKeyPair;
+    );
+    if (!('publicKey' in kp && 'privateKey' in kp)) throw new Error('Not a CryptoKeyPair');
     const l = new Ledger();
     const event = await l.commit({ action: 'transfer' }, 'default', undefined, {
         publicKey: kp.publicKey,

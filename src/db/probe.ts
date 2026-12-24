@@ -2,8 +2,9 @@ import { MongoClient } from 'mongodb';
 
 try {
   process.loadEnvFile();
-} catch (e) {
-  // .env might be missing or already loaded
+} catch (e: unknown) {
+  const isEnoent = typeof e === 'object' && e !== null && 'code' in e && e.code === 'ENOENT';
+  if (!isEnoent) throw e;
 }
 
 async function probe() {
@@ -26,8 +27,9 @@ async function probe() {
       const buildInfo = await adminDb.command({ buildInfo: 1 });
       version = buildInfo.version;
       console.log(`MongoDB Server Version: ${version}`);
-    } catch (err: any) {
-      console.log('Could not fetch buildInfo (permission error or limited role):', err.message);
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.log('Could not fetch buildInfo (permission error or limited role):', errMsg);
       // Fallback: try db stats or simple ping
       const db = client.db(dbName);
       const pingRes = await db.command({ ping: 1 });
@@ -46,8 +48,9 @@ async function probe() {
       console.log('Unable to parse major version for Queryable Encryption prefix/suffix/substring evaluation.');
     }
 
-  } catch (error: any) {
-    console.error('Probe failed:', error.message);
+  } catch (error: unknown) {
+    const msg = error instanceof Error ? error.message : String(error);
+    console.error('Probe failed:', msg);
   } finally {
     await client.close();
     console.log('MongoDB connection closed cleanly.');

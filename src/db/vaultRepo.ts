@@ -1,4 +1,4 @@
-import { Collection, Binary } from 'mongodb';
+import { Binary, type Collection } from 'mongodb';
 import type { KdfConfig } from '../vault/vault.ts';
 
 export type EncryptedEnvelopeDoc = {
@@ -25,11 +25,15 @@ export class VaultRepo {
   }
 
   private fromBinary(bin: Binary): Uint8Array<ArrayBuffer> {
-    const raw = Buffer.from(bin.buffer as unknown as Uint8Array);
-    const out = new Uint8Array(new ArrayBuffer(raw.length));
-    out.set(raw);
+    const raw = bin.buffer;
+    const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    const end = bin.position !== undefined ? Math.min(bin.position, buf.length) : buf.length;
+    const sliced = buf.subarray(0, end);
+    const out = new Uint8Array(new ArrayBuffer(sliced.length));
+    out.set(sliced);
     return out;
   }
+
 
   async saveVaultBlob(
     docId: string,
@@ -88,4 +92,31 @@ export class VaultRepo {
       ciphertext: this.fromBinary(doc.ciphertext),
     };
   }
+
+  async listVaultBlobs(ownerId?: string): Promise<Array<{
+    salt: Uint8Array<ArrayBuffer>;
+    wrappedDek: Uint8Array<ArrayBuffer>;
+    kekIv: Uint8Array<ArrayBuffer>;
+    dataIv: Uint8Array<ArrayBuffer>;
+    ciphertext: Uint8Array<ArrayBuffer>;
+    kdf: KdfConfig;
+    docId: string;
+    ownerId: string;
+    updatedAt: Date;
+  }>> {
+    const query = ownerId ? { ownerId } : {};
+    const docs = await this.collection.find(query).toArray();
+    return docs.map(doc => ({
+      docId: doc.docId,
+      ownerId: doc.ownerId,
+      updatedAt: doc.updatedAt,
+      kdf: doc.kdf,
+      salt: this.fromBinary(doc.salt),
+      wrappedDek: this.fromBinary(doc.wrappedDek),
+      kekIv: this.fromBinary(doc.kekIv),
+      dataIv: this.fromBinary(doc.dataIv),
+      ciphertext: this.fromBinary(doc.ciphertext),
+    }));
+  }
 }
+

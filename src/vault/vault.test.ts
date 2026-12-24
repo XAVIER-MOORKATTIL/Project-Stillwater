@@ -1,11 +1,12 @@
 import { it } from 'node:test';
 import assert from 'node:assert';
 import { Vault } from './vault.ts';
+import type { KdfConfig } from './vault.ts';
 
 const vault = new Vault();
 const password = 'my-secret-password';
 const data = 'some-sensitive-data';
-let blob: any;
+let blob: Awaited<ReturnType<typeof vault.encrypt>>;
 
 it('Round-trip', async () => {
   blob = await vault.encrypt(data, password);

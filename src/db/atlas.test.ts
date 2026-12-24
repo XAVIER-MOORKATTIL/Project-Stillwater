@@ -1,6 +1,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert';
-import { MongoClient, Collection } from 'mongodb';
+import { MongoClient } from 'mongodb';
+import type { Collection } from 'mongodb';
 import { Vault } from '../vault/vault.ts';
 import { VaultRepo, type EncryptedEnvelopeDoc } from './vaultRepo.ts';
 import { LedgerRepo, type LedgerDoc } from './ledgerRepo.ts';
@@ -8,7 +9,10 @@ import { PolicyEngine, type Rule } from '../policy/engine.ts';
 
 try {
   process.loadEnvFile();
-} catch (e) {}
+} catch (e: unknown) {
+  const isEnoent = typeof e === 'object' && e !== null && 'code' in e && e.code === 'ENOENT';
+  if (!isEnoent) throw e;
+}
 
 const MONGODB_URI = process.env.MONGODB_URI;
 const MONGODB_DB_NAME = process.env.MONGODB_DB_NAME || 'test_stillwater';
@@ -102,8 +106,9 @@ test('Real MongoDB Atlas Integration Tests (Option A)', { skip: shouldSkip ? 'MO
         hash: 'dummyhash',
         signature: 'dummysig'
       });
-    }, (err: any) => {
-      return err && (err.code === 11000 || err.message?.includes('11000'));
+    }, (err: unknown) => {
+      const e = err as { code?: number; message?: string };
+      return e && (e.code === 11000 || e.message?.includes('11000'));
     }, 'Duplicate (ledger_id, sequence_num) must fail with error code 11000');
   });
 
