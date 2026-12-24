@@ -1,20 +1,30 @@
 import { it } from 'node:test';
 import assert from 'node:assert';
 import { Ledger, type LedgerEvent } from './chain.ts';
-import { webcrypto } from 'node:crypto';
+import canonicalize from 'canonicalize';
 
-it('ledger integrity & RFC 8785 canonicalize hashing', async () => {
+it('ledger integrity & RFC 8785 canonicalize hashing with key reordering', async () => {
     const l = new Ledger();
-    const e0 = await l.commit({ test: 'data' });
+    const e0 = await l.commit({ a: 1, b: 2 });
     assert.strictEqual(e0.seq, 0);
     assert.strictEqual(e0.prevHash, '0');
-    const e1 = await l.commit({ test: 'next' });
+
+    // Calculate expected hash of e0
+    const e0Hash = await l['calculateHash'](e0);
+
+    // Commit with different key order in payload
+    const e1 = await l.commit({ b: 2, a: 1 });
     assert.strictEqual(e1.seq, 1);
-    assert.notStrictEqual(e1.prevHash, '0');
+    assert.strictEqual(e1.prevHash, e0Hash, 'e1.prevHash must exactly equal e0 hash');
+
+    // Verify RFC 8785 canonicalize produces identical hash for objects with different key orders
+    const hash1 = canonicalize({ a: 1, b: 2 });
+    const hash2 = canonicalize({ b: 2, a: 1 });
+    assert.strictEqual(hash1, hash2, 'RFC 8785 canonicalize must normalize object key order');
 });
 
-it('Ed25519 signing and verification', async () => {
-    const kp = await webcrypto.subtle.generateKey(
+it('Ed25519 signing and verification with signature tampering', async () => {
+    const kp = await globalThis.crypto.subtle.generateKey(
         { name: 'Ed25519' },
         true,
         ['sign', 'verify']
@@ -27,6 +37,14 @@ it('Ed25519 signing and verification', async () => {
     assert.ok(event.signature, 'Event should have a signature');
     const isValid = await l.verifyEvent(event, kp.publicKey);
     assert.strictEqual(isValid, true, 'Ed25519 signature verification should succeed');
+
+    // Test flipping a byte in an Ed25519 signature
+    const sigBytes = new Uint8Array(event.signature!.match(/.{1,2}/g)!.map(byte => parseInt(byte, 16)));
+    sigBytes[0] ^= 1; // flip a bit
+    const tamperedSig = Array.from(sigBytes).map(b => b.toString(16).padStart(2, '0')).join('');
+    const tamperedEvent = { ...event, signature: tamperedSig };
+    const isTamperedValid = await l.verifyEvent(tamperedEvent, kp.publicKey);
+    assert.strictEqual(isTamperedValid, false, 'Tampered signature verification must fail');
 });
 
 it('unique ledger_id and sequence_num rejection', async () => {
@@ -53,5 +71,6 @@ it('fork and equivocation detection', async () => {
     const hasFork = l.detectFork(chainA, chainB);
     assert.strictEqual(hasFork, true, 'Fork / equivocation should be detected');
 });
+
 
 

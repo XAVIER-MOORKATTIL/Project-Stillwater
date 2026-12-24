@@ -4,7 +4,8 @@
   "type": "module",
   "dependencies": {
     "canonicalize": "^5.1.0",
-    "hash-wasm": "^4.13.0"
+    "hash-wasm": "^4.13.0",
+    "mongodb": "^8.0.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
