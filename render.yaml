@@ -2,6 +2,7 @@ services:
   - type: web
     name: project-stillwater
     runtime: docker
+    plan: free
     dockerfilePath: ./Dockerfile
     healthCheckPath: /healthz
     envVars:
