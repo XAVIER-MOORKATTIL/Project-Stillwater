@@ -89,7 +89,7 @@ Never commit `.env` or real database credentials to Git.
 ## Live Smoke Checks (PowerShell)
 
 ```powershell
-$url = '[https://project-stillwater.onrender.com](https://project-stillwater.onrender.com)'
+$url = 'https://project-stillwater.onrender.com'
 
 # Liveness & security headers
 $health = Invoke-WebRequest -Uri "$url/healthz" -UseBasicParsing
@@ -101,7 +101,7 @@ $health.Headers['Referrer-Policy']
 # Cross-origin write blocked (expect 403)
 try {
   Invoke-WebRequest -Uri "$url/api/auth/login" -Method POST -ContentType 'application/json' `
-    -Headers @{ Origin = '[https://evil.example](https://evil.example)' } -Body '{"ownerId":"x","authPassword":"y"}' -UseBasicParsing | Out-Null
+    -Headers @{ Origin = 'https://evil.example' } -Body '{"ownerId":"x","authPassword":"y"}' -UseBasicParsing | Out-Null
 } catch { $_.Exception.Response.StatusCode.value__ }
 
 # Spoofed identity header rejected (expect 401)
