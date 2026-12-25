@@ -61,7 +61,13 @@ export class WireGlass {
   }
 
   record(snapshot: ExchangeSnapshot) {
-    this.buffer.unshift(snapshot);
+    const sanitizedSnapshot = { ...snapshot };
+    for (const secret of this.secrets) {
+      if (sanitizedSnapshot.requestPreview.includes(secret)) {
+        sanitizedSnapshot.requestPreview = sanitizedSnapshot.requestPreview.split(secret).join('[REDACTED]');
+      }
+    }
+    this.buffer.unshift(sanitizedSnapshot);
     if (this.buffer.length > this.maxEntries) {
       this.buffer.pop();
     }

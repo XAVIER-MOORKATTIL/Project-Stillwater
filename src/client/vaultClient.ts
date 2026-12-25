@@ -1,103 +1,772 @@
-import { Vault } from '../vault/vault.ts';
+import { Vault, DEFAULT_KDF_CONFIG, type KdfConfig } from '../vault/vault.ts';
+import { Ledger, type LedgerEvent } from '../ledger/chain.ts';
 import { WireGlass } from './wireGlass.ts';
-import { RollbackScanner, type StorageLike } from './rollbackPin.ts';
+import { RollbackScanner, type RollbackPin, type StorageLike } from './rollbackPin.ts';
 
 export type ClientState = 'locked' | 'deriving' | 'unlocked';
 
-export class VaultClient {
-  private vault: Vault;
-  private state: ClientState = 'locked';
-  private decryptedEntries: Record<string, unknown>[] = [];
-  public wireGlass: WireGlass;
-  private rollbackScanner: RollbackScanner;
-  private fetchFn: typeof fetch;
+export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
-  constructor(storage: StorageLike, fetchFn: typeof fetch = globalThis.fetch) {
-    this.vault = new Vault();
-    this.wireGlass = new WireGlass();
-    this.rollbackScanner = new RollbackScanner(storage);
-    this.fetchFn = fetchFn;
+export type KdfMetrics = {
+  elapsedMs: number;
+  memoryKiB: number;
+  iterations: number;
+  parallelism: number;
+};
+
+export type KdfResult = {
+  keyBytes: Uint8Array<ArrayBuffer>;
+  metrics: KdfMetrics;
+};
+
+export type KdfDeriver = (
+  password: string,
+  salt: Uint8Array<ArrayBuffer>,
+  kdf: KdfConfig
+) => Promise<KdfResult>;
+
+export type VaultRecord = {
+  docId: string;
+  title: string;
+  body: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type UnlockResult = {
+  unlockedCount: number;
+  failedCount: number;
+  totalCount: number;
+};
+
+export type AppendResult = {
+  ledgerId: string;
+  sequenceNum: number;
+  hash: string;
+  signedOnSubmit: boolean;
+};
+
+type WireVaultEnvelope = {
+  docId: string;
+  ownerId: string;
+  updatedAt: string;
+  kdf: KdfConfig;
+  salt: string;
+  wrappedDek: string;
+  kekIv: string;
+  dataIv: string;
+  ciphertext: string;
+};
+
+type BinaryVaultEnvelope = {
+  salt: Uint8Array<ArrayBuffer>;
+  wrappedDek: Uint8Array<ArrayBuffer>;
+  kekIv: Uint8Array<ArrayBuffer>;
+  dataIv: Uint8Array<ArrayBuffer>;
+  ciphertext: Uint8Array<ArrayBuffer>;
+  kdf: KdfConfig;
+};
+
+type VaultClientOptions = {
+  fetchFn?: FetchLike;
+  kdfDeriver?: KdfDeriver;
+  ownerId?: string;
+};
+
+const SAFE_ID_RE = /^[A-Za-z0-9_\-\.]+$/;
+const PREVIEW_LIMIT = 1200;
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+function validateSafeId(val: string, fieldName: string): string {
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.length > 256 || !SAFE_ID_RE.test(trimmed)) {
+    throw new Error(`Invalid ${fieldName}: use only letters, numbers, '-', '_', or '.' (max 256 chars)`);
+  }
+  return trimmed;
+}
+
+function copyToArrayBuffer(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(bytes.byteLength));
+  out.set(bytes);
+  return out;
+}
+
+function randomBytes(length: number): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(length));
+  globalThis.crypto.getRandomValues(out);
+  return out;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return globalThis.btoa(binary);
+}
+
+function base64ToBytes(b64: string, fieldName: string, expectedBytes?: number): Uint8Array<ArrayBuffer> {
+  const binary = globalThis.atob(b64);
+  if (expectedBytes !== undefined && binary.length !== expectedBytes) {
+    throw new Error(`Invalid ${fieldName} length: expected ${expectedBytes} bytes, got ${binary.length}`);
+  }
+  const out = new Uint8Array(new ArrayBuffer(binary.length));
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
+function truncatePreview(text: string): string {
+  if (text.length <= PREVIEW_LIMIT) return text;
+  return `${text.slice(0, PREVIEW_LIMIT)}… [truncated]`;
+}
+
+function parseKdfConfig(val: unknown): KdfConfig {
+  if (!isPlainObject(val)) {
+    throw new Error('Envelope missing valid kdf config');
+  }
+  if (
+    typeof val.memorySize !== 'number' ||
+    typeof val.iterations !== 'number' ||
+    typeof val.parallelism !== 'number' ||
+    typeof val.hashLength !== 'number'
+  ) {
+    throw new Error('Envelope kdf fields must be numbers');
+  }
+  return {
+    memorySize: val.memorySize,
+    iterations: val.iterations,
+    parallelism: val.parallelism,
+    hashLength: val.hashLength,
+  };
+}
+
+function parseWireEnvelope(val: unknown): WireVaultEnvelope {
+  if (!isPlainObject(val)) {
+    throw new Error('Invalid vault envelope object');
+  }
+  if (
+    typeof val.docId !== 'string' ||
+    typeof val.ownerId !== 'string' ||
+    typeof val.salt !== 'string' ||
+    typeof val.wrappedDek !== 'string' ||
+    typeof val.kekIv !== 'string' ||
+    typeof val.dataIv !== 'string' ||
+    typeof val.ciphertext !== 'string'
+  ) {
+    throw new Error('Vault envelope missing required string fields');
   }
 
-  getState() { return this.state; }
+  return {
+    docId: val.docId,
+    ownerId: val.ownerId,
+    updatedAt: typeof val.updatedAt === 'string' ? val.updatedAt : '',
+    kdf: parseKdfConfig(val.kdf),
+    salt: val.salt,
+    wrappedDek: val.wrappedDek,
+    kekIv: val.kekIv,
+    dataIv: val.dataIv,
+    ciphertext: val.ciphertext,
+  };
+}
 
-  async lock() {
+function parseLedgerEvents(val: unknown): LedgerEvent[] {
+  if (!isPlainObject(val) || !Array.isArray(val.events)) {
+    throw new Error('Invalid ledger response payload');
+  }
+
+  const out: LedgerEvent[] = [];
+  for (const item of val.events) {
+    if (!isPlainObject(item)) {
+      throw new Error('Invalid ledger event entry');
+    }
+    const seq = typeof item.sequence_num === 'number' ? item.sequence_num : item.seq;
+    if (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 0) {
+      throw new Error('Ledger event missing valid sequence_num');
+    }
+    if (typeof item.prevHash !== 'string' || typeof item.hash !== 'string') {
+      throw new Error('Ledger event missing hash chain fields');
+    }
+    const mapped: LedgerEvent = {
+      seq,
+      payload: item.payload,
+      prevHash: item.prevHash,
+      hash: item.hash,
+    };
+    if (typeof item.signature === 'string') {
+      mapped.signature = item.signature;
+    }
+    out.push(mapped);
+  }
+  return out;
+}
+
+function extractErrorMessage(parsed: unknown, fallback: string): string {
+  if (isPlainObject(parsed) && typeof parsed.error === 'string' && parsed.error.trim()) {
+    return parsed.error;
+  }
+  return fallback;
+}
+
+function parseRecordContent(docId: string, updatedAt: string, plaintext: string): VaultRecord {
+  try {
+    const parsed: unknown = JSON.parse(plaintext);
+    if (isPlainObject(parsed)) {
+      const title = typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title : docId;
+      const body = typeof parsed.body === 'string' ? parsed.body : plaintext;
+      const createdAt = typeof parsed.createdAt === 'string' ? parsed.createdAt : updatedAt;
+      return { docId, title, body, createdAt, updatedAt };
+    }
+  } catch {
+    // Non-JSON plaintext from an external tool/test is still displayed cleanly.
+  }
+  return { docId, title: docId, body: plaintext, createdAt: updatedAt, updatedAt };
+}
+
+function parseWorkerReply(data: unknown):
+  | { id: string; ok: true; keyBytes: Uint8Array<ArrayBuffer>; metrics: KdfMetrics }
+  | { id: string; ok: false; error: string }
+  | null {
+  if (!isPlainObject(data) || typeof data.id !== 'string' || typeof data.ok !== 'boolean') {
+    return null;
+  }
+
+  if (data.ok) {
+    if (
+      !(data.keyBytes instanceof Uint8Array) ||
+      typeof data.elapsedMs !== 'number' ||
+      typeof data.memoryKiB !== 'number' ||
+      typeof data.iterations !== 'number' ||
+      typeof data.parallelism !== 'number'
+    ) {
+      return { id: data.id, ok: false, error: 'Malformed KDF worker response' };
+    }
+    return {
+      id: data.id,
+      ok: true,
+      keyBytes: copyToArrayBuffer(data.keyBytes),
+      metrics: {
+        elapsedMs: data.elapsedMs,
+        memoryKiB: data.memoryKiB,
+        iterations: data.iterations,
+        parallelism: data.parallelism,
+      },
+    };
+  }
+
+  const errMsg = typeof data.error === 'string' && data.error.trim() ? data.error : 'KDF worker failed';
+  return { id: data.id, ok: false, error: errMsg };
+}
+
+export function createWorkerKdfDeriver(worker: Worker): KdfDeriver {
+  type PendingRequest = {
+    resolve: (result: KdfResult) => void;
+    reject: (error: Error) => void;
+  };
+
+  const pending = new Map<string, PendingRequest>();
+
+  worker.addEventListener('message', (event: MessageEvent<unknown>) => {
+    const reply = parseWorkerReply(event.data);
+    if (!reply) return;
+
+    const entry = pending.get(reply.id);
+    if (!entry) return;
+    pending.delete(reply.id);
+
+    if (reply.ok) {
+      entry.resolve({ keyBytes: reply.keyBytes, metrics: reply.metrics });
+    } else {
+      entry.reject(new Error(reply.error));
+    }
+  });
+
+  worker.addEventListener('error', () => {
+    const workerError = new Error('Argon2id Web Worker encountered an error');
+    for (const [id, entry] of pending.entries()) {
+      pending.delete(id);
+      entry.reject(workerError);
+    }
+  });
+
+  return (password: string, salt: Uint8Array<ArrayBuffer>, kdf: KdfConfig): Promise<KdfResult> => {
+    const id = globalThis.crypto.randomUUID();
+    const saltCopy = copyToArrayBuffer(salt);
+
+    return new Promise<KdfResult>((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      worker.postMessage({
+        id,
+        password,
+        salt: saltCopy,
+        kdf: {
+          memorySize: kdf.memorySize,
+          iterations: kdf.iterations,
+          parallelism: kdf.parallelism,
+          hashLength: kdf.hashLength,
+        },
+      });
+    });
+  };
+}
+
+export class VaultClient {
+  public readonly wireGlass: WireGlass;
+  public readonly rollbackScanner: RollbackScanner;
+
+  private readonly fetchFn: FetchLike;
+  private readonly kdfDeriver: KdfDeriver | null;
+  private readonly ledger: Ledger;
+  private fallbackVault: Vault | null = null;
+
+  private state: ClientState = 'locked';
+  private ownerId: string;
+  private sessionPassword: string | null = null;
+  private decryptedEntries: VaultRecord[] = [];
+  private failedDecryptCount = 0;
+  private lastKdfMetrics: KdfMetrics | null = null;
+  private signingKeyPair: CryptoKeyPair | null = null;
+  private sessionSubmittedHashes = new Set<string>();
+  private totalRequestBytes = 0;
+
+  constructor(storage: StorageLike, options: VaultClientOptions = {}) {
+    this.wireGlass = new WireGlass();
+    this.rollbackScanner = new RollbackScanner(storage);
+    this.ledger = new Ledger();
+    this.fetchFn = options.fetchFn ?? ((input: string, init?: RequestInit) => globalThis.fetch(input, init));
+    this.kdfDeriver = options.kdfDeriver ?? null;
+    this.ownerId = options.ownerId?.trim() || 'local-dev-user';
+  }
+
+  private getFallbackVault(): Vault {
+    if (!this.fallbackVault) {
+      this.fallbackVault = new Vault();
+    }
+    return this.fallbackVault;
+  }
+
+  getState(): ClientState {
+    return this.state;
+  }
+
+  getOwnerId(): string {
+    return this.ownerId;
+  }
+
+  setOwnerId(ownerId: string): string {
+    const valid = validateSafeId(ownerId, 'ownerId');
+    this.ownerId = valid;
+    return valid;
+  }
+
+  getLastKdfMetrics(): KdfMetrics | null {
+    return this.lastKdfMetrics ? { ...this.lastKdfMetrics } : null;
+  }
+
+  getRecords(): VaultRecord[] {
+    return this.decryptedEntries.map((entry) => ({ ...entry }));
+  }
+
+  getFailedDecryptCount(): number {
+    return this.failedDecryptCount;
+  }
+
+  getTotalRequestBytes(): number {
+    return this.totalRequestBytes;
+  }
+
+  wasSignedInSession(hash: string | undefined): boolean {
+    return typeof hash === 'string' && this.sessionSubmittedHashes.has(hash);
+  }
+
+  lock(): void {
     this.state = 'locked';
+    this.sessionPassword = null;
     this.decryptedEntries = [];
+    this.failedDecryptCount = 0;
+    this.lastKdfMetrics = null;
+    this.signingKeyPair = null;
+    this.sessionSubmittedHashes.clear();
+    this.totalRequestBytes = 0;
     this.wireGlass.clear();
   }
 
-  async search(query: string): Promise<Record<string, unknown>[]> {
-    if (this.state !== 'unlocked') throw new Error('Vault locked');
-    const q = query.toLowerCase();
-    return this.decryptedEntries.filter(e => 
-      JSON.stringify(e).toLowerCase().includes(q)
-    );
+  search(query: string): VaultRecord[] {
+    if (this.state !== 'unlocked') {
+      return [];
+    }
+    const q = query.trim().toLowerCase();
+    if (!q) {
+      return this.getRecords();
+    }
+    return this.decryptedEntries
+      .filter((entry) => {
+        return (
+          entry.docId.toLowerCase().includes(q) ||
+          entry.title.toLowerCase().includes(q) ||
+          entry.body.toLowerCase().includes(q)
+        );
+      })
+      .map((entry) => ({ ...entry }));
   }
 
-  async fetchVault(docId: string, password: string) {
-    this.state = 'deriving';
-    try {
-      const response = await this.fetchFn(`/api/vault/${docId}`);
-      
-      // WireGlass record
-      const snapshot = {
-        id: docId,
-        timestamp: Date.now(),
-        method: 'GET',
-        path: `/api/vault/${docId}`,
-        status: response.status,
-        requestBytes: 0,
-        responseBytes: 0,
-        requestPreview: '',
-        responsePreview: '',
-        leakedSecretsCount: 0,
-        forbiddenKeysFound: []
-      };
-      this.wireGlass.record(snapshot);
+  private async tracedRequest(
+    method: 'GET' | 'POST',
+    path: string,
+    body?: Record<string, unknown>
+  ): Promise<{ status: number; ok: boolean; json: unknown }> {
+    const requestText = body !== undefined ? JSON.stringify(body) : '';
+    const requestBytes = requestText ? utf8ByteLength(requestText) : 0;
+    const inspection =
+      body !== undefined
+        ? this.wireGlass.inspectRequest(method, path, body)
+        : { leakedCount: 0, forbiddenKeys: [] };
 
-      if (!response.ok) throw new Error('Failed to fetch vault');
-      const blob = await response.json();
-      
-      // Decrypt
-      const decrypted = await this.vault.decrypt(blob, password);
-      this.decryptedEntries = JSON.parse(decrypted);
+    const headers: Record<string, string> = {
+      'x-owner-id': this.ownerId,
+    };
+    const init: RequestInit = { method, headers };
+
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      init.body = requestText;
+    }
+
+    let response: Response;
+    try {
+      response = await this.fetchFn(path, init);
+    } catch (err: unknown) {
+      this.totalRequestBytes += requestBytes;
+      this.wireGlass.record({
+        id: globalThis.crypto.randomUUID(),
+        timestamp: Date.now(),
+        method,
+        path,
+        status: 0,
+        requestBytes,
+        responseBytes: 0,
+        requestPreview: requestText ? truncatePreview(requestText) : '(empty body)',
+        responsePreview: err instanceof Error ? err.message : 'Network error',
+        leakedSecretsCount: inspection.leakedCount,
+        forbiddenKeysFound: inspection.forbiddenKeys,
+      });
+      throw err;
+    }
+
+    const responseText = await response.text();
+    const responseBytes = responseText ? utf8ByteLength(responseText) : 0;
+    this.totalRequestBytes += requestBytes;
+
+    this.wireGlass.record({
+      id: globalThis.crypto.randomUUID(),
+      timestamp: Date.now(),
+      method,
+      path,
+      status: response.status,
+      requestBytes,
+      responseBytes,
+      requestPreview: requestText ? truncatePreview(requestText) : '(empty body)',
+      responsePreview: responseText ? truncatePreview(responseText) : '(empty response)',
+      leakedSecretsCount: inspection.leakedCount,
+      forbiddenKeysFound: inspection.forbiddenKeys,
+    });
+
+    let parsed: unknown = null;
+    if (responseText.trim()) {
+      try {
+        parsed = JSON.parse(responseText);
+      } catch {
+        parsed = { raw: truncatePreview(responseText) };
+      }
+    }
+
+    return { status: response.status, ok: response.ok, json: parsed };
+  }
+
+  private async encryptEnvelope(plaintext: string, password: string): Promise<BinaryVaultEnvelope> {
+    if (!this.kdfDeriver) {
+      return this.getFallbackVault().encrypt(plaintext, password);
+    }
+
+    const kdf: KdfConfig = { ...DEFAULT_KDF_CONFIG };
+    const salt = randomBytes(16);
+    const derived = await this.kdfDeriver(password, salt, kdf);
+    this.lastKdfMetrics = derived.metrics;
+
+    const dek = randomBytes(32);
+    let kek: CryptoKey;
+    try {
+      kek = await globalThis.crypto.subtle.importKey('raw', derived.keyBytes, { name: 'AES-GCM' }, false, ['encrypt']);
+    } finally {
+      derived.keyBytes.fill(0);
+    }
+
+    const kekIv = randomBytes(12);
+    const wrappedDek = copyToArrayBuffer(
+      new Uint8Array(await globalThis.crypto.subtle.encrypt({ name: 'AES-GCM', iv: kekIv }, kek, dek))
+    );
+
+    let dekKey: CryptoKey;
+    try {
+      dekKey = await globalThis.crypto.subtle.importKey('raw', dek, { name: 'AES-GCM' }, false, ['encrypt']);
+    } finally {
+      dek.fill(0);
+    }
+
+    const dataIv = randomBytes(12);
+    const ciphertext = copyToArrayBuffer(
+      new Uint8Array(
+        await globalThis.crypto.subtle.encrypt(
+          { name: 'AES-GCM', iv: dataIv },
+          dekKey,
+          new TextEncoder().encode(plaintext)
+        )
+      )
+    );
+
+    return { salt, wrappedDek, kekIv, dataIv, ciphertext, kdf };
+  }
+
+  private async decryptEnvelope(envelope: BinaryVaultEnvelope, password: string): Promise<string> {
+    if (!this.kdfDeriver) {
+      return this.getFallbackVault().decrypt(envelope, password);
+    }
+
+    const derived = await this.kdfDeriver(password, envelope.salt, envelope.kdf);
+    this.lastKdfMetrics = derived.metrics;
+
+    let kek: CryptoKey;
+    try {
+      kek = await globalThis.crypto.subtle.importKey('raw', derived.keyBytes, { name: 'AES-GCM' }, false, ['decrypt']);
+    } finally {
+      derived.keyBytes.fill(0);
+    }
+
+    const dek = copyToArrayBuffer(
+      new Uint8Array(
+        await globalThis.crypto.subtle.decrypt({ name: 'AES-GCM', iv: envelope.kekIv }, kek, envelope.wrappedDek)
+      )
+    );
+
+    let decrypted: ArrayBuffer;
+    try {
+      const dekKey = await globalThis.crypto.subtle.importKey('raw', dek, { name: 'AES-GCM' }, false, ['decrypt']);
+      decrypted = await globalThis.crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: envelope.dataIv },
+        dekKey,
+        envelope.ciphertext
+      );
+    } finally {
+      dek.fill(0);
+    }
+
+    return new TextDecoder().decode(decrypted);
+  }
+
+  async unlock(password: string): Promise<UnlockResult> {
+    if (!password) {
+      throw new Error('Passphrase is required');
+    }
+
+    this.state = 'deriving';
+    this.wireGlass.registerSecret(password);
+
+    try {
+      const res = await this.tracedRequest('GET', '/api/vault');
+      if (!res.ok) {
+        throw new Error(extractErrorMessage(res.json, `Failed to list vault envelopes (${res.status})`));
+      }
+      if (!isPlainObject(res.json) || !Array.isArray(res.json.items)) {
+        throw new Error('Unexpected vault list response from server');
+      }
+
+      const envelopes = res.json.items.map(parseWireEnvelope);
+
+      if (envelopes.length === 0) {
+        if (this.kdfDeriver) {
+          const probe = await this.kdfDeriver(password, randomBytes(16), { ...DEFAULT_KDF_CONFIG });
+          probe.keyBytes.fill(0);
+          this.lastKdfMetrics = probe.metrics;
+        }
+        this.sessionPassword = password;
+        this.decryptedEntries = [];
+        this.failedDecryptCount = 0;
+        this.state = 'unlocked';
+        return { unlockedCount: 0, failedCount: 0, totalCount: 0 };
+      }
+
+      const loaded: VaultRecord[] = [];
+      let failedCount = 0;
+
+      for (const env of envelopes) {
+        try {
+          const binary: BinaryVaultEnvelope = {
+            salt: base64ToBytes(env.salt, 'salt'),
+            wrappedDek: base64ToBytes(env.wrappedDek, 'wrappedDek'),
+            kekIv: base64ToBytes(env.kekIv, 'kekIv', 12),
+            dataIv: base64ToBytes(env.dataIv, 'dataIv', 12),
+            ciphertext: base64ToBytes(env.ciphertext, 'ciphertext'),
+            kdf: env.kdf,
+          };
+          const plaintext = await this.decryptEnvelope(binary, password);
+          const record = parseRecordContent(env.docId, env.updatedAt, plaintext);
+          this.wireGlass.registerSecret(record.title);
+          this.wireGlass.registerSecret(record.body);
+          loaded.push(record);
+        } catch {
+          failedCount++;
+        }
+      }
+
+      if (loaded.length === 0 && failedCount > 0) {
+        this.sessionPassword = null;
+        this.decryptedEntries = [];
+        this.failedDecryptCount = failedCount;
+        this.state = 'locked';
+        throw new Error('Decryption failed — check passphrase (zero passphrase bytes were sent)');
+      }
+
+      this.sessionPassword = password;
+      this.decryptedEntries = loaded;
+      this.failedDecryptCount = failedCount;
       this.state = 'unlocked';
-    } catch (err) {
+      return { unlockedCount: loaded.length, failedCount, totalCount: envelopes.length };
+    } catch (err: unknown) {
       this.state = 'locked';
+      this.sessionPassword = null;
+      this.decryptedEntries = [];
       throw err;
     }
   }
 
-  async appendLedgerEvent(ledgerId: string, payload: unknown, pin?: { seq: number; headHash: string }) {
-    const body = { payload, clientPin: pin };
-    const { leakedCount, forbiddenKeys } = this.wireGlass.inspectRequest('POST', `/api/ledger/${ledgerId}/events`, body);
-    
-    const response = await this.fetchFn(`/api/ledger/${ledgerId}/events`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    });
-
-    this.wireGlass.record({
-      id: `${ledgerId}_${Date.now()}`,
-      timestamp: Date.now(),
-      method: 'POST',
-      path: `/api/ledger/${ledgerId}/events`,
-      status: response.status,
-      requestBytes: JSON.stringify(body).length,
-      responseBytes: 0,
-      requestPreview: `Leaks: ${leakedCount}, ForbiddenKeys: ${forbiddenKeys.join(',')}`,
-      responsePreview: '',
-      leakedSecretsCount: leakedCount,
-      forbiddenKeysFound: forbiddenKeys
-    });
-    
-    if (!response.ok) {
-      const err = await response.json() as { error?: string };
-      throw new Error(err.error || 'Failed to append');
+  async saveRecord(input: { docId?: string; title: string; body: string }): Promise<VaultRecord> {
+    if (this.state !== 'unlocked' || this.sessionPassword === null) {
+      throw new Error('Unlock the vault before encrypting and storing records');
     }
-    
-    return response.json();
+
+    const title = input.title.trim();
+    const body = input.body.trim();
+    if (!title || !body) {
+      throw new Error('Both title and secret body are required');
+    }
+
+    const rawDocId = input.docId?.trim();
+    const docId = rawDocId
+      ? validateSafeId(rawDocId, 'docId')
+      : `note-${Date.now()}-${bytesToBase64(randomBytes(3)).replace(/[^A-Za-z0-9]/g, '')}`;
+
+    this.wireGlass.registerSecret(title);
+    this.wireGlass.registerSecret(body);
+
+    const createdAt = new Date().toISOString();
+    const plaintext = JSON.stringify({ title, body, createdAt });
+    const encrypted = await this.encryptEnvelope(plaintext, this.sessionPassword);
+
+    const wirePayload: Record<string, unknown> = {
+      docId,
+      ownerId: this.ownerId,
+      kdf: encrypted.kdf,
+      salt: bytesToBase64(encrypted.salt),
+      wrappedDek: bytesToBase64(encrypted.wrappedDek),
+      kekIv: bytesToBase64(encrypted.kekIv),
+      dataIv: bytesToBase64(encrypted.dataIv),
+      ciphertext: bytesToBase64(encrypted.ciphertext),
+    };
+
+    const res = await this.tracedRequest('POST', '/api/vault', wirePayload);
+    if (!res.ok) {
+      throw new Error(extractErrorMessage(res.json, `Failed to store encrypted envelope (${res.status})`));
+    }
+
+    const record: VaultRecord = { docId, title, body, createdAt, updatedAt: createdAt };
+    this.decryptedEntries = [record, ...this.decryptedEntries.filter((e) => e.docId !== docId)];
+    return record;
+  }
+
+  async loadAndVerifyLedger(ledgerId: string): Promise<{ events: LedgerEvent[]; pin: RollbackPin | null }> {
+    const safeId = validateSafeId(ledgerId, 'ledgerId');
+    const res = await this.tracedRequest('GET', `/api/ledger/${encodeURIComponent(safeId)}/events`);
+    if (!res.ok) {
+      throw new Error(extractErrorMessage(res.json, `Failed to fetch ledger (${res.status})`));
+    }
+
+    const events = parseLedgerEvents(res.json);
+    const pin = await this.rollbackScanner.verifyAndPin(safeId, events);
+    return { events, pin };
+  }
+
+  private async trySignHash(hash: string): Promise<{ signature: string; signerPublicKey: string } | null> {
+    try {
+      if (!this.signingKeyPair) {
+        this.signingKeyPair = await globalThis.crypto.subtle.generateKey(
+          { name: 'Ed25519' },
+          false,
+          ['sign', 'verify']
+        );
+      }
+      const rawPub = new Uint8Array(await globalThis.crypto.subtle.exportKey('raw', this.signingKeyPair.publicKey));
+      const sigBuf = await globalThis.crypto.subtle.sign(
+        { name: 'Ed25519' },
+        this.signingKeyPair.privateKey,
+        new TextEncoder().encode(hash)
+      );
+      return {
+        signature: bytesToBase64(new Uint8Array(sigBuf)),
+        signerPublicKey: bytesToBase64(rawPub),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async appendLedgerEvent(
+    ledgerId: string,
+    payload: unknown,
+    verifiedChain: LedgerEvent[]
+  ): Promise<AppendResult> {
+    const safeId = validateSafeId(ledgerId, 'ledgerId');
+    const latest = verifiedChain.length > 0 ? verifiedChain[verifiedChain.length - 1] : null;
+    const seq = latest ? latest.seq + 1 : 0;
+    const prevHash = latest && typeof latest.hash === 'string' ? latest.hash : '0';
+    const hash = await this.ledger.calculateHash({ seq, payload, prevHash });
+
+    const body: Record<string, unknown> = { payload };
+    const sigBundle = await this.trySignHash(hash);
+    if (sigBundle) {
+      body.signature = sigBundle.signature;
+      body.signerPublicKey = sigBundle.signerPublicKey;
+    }
+    if (latest && typeof latest.hash === 'string') {
+      body.clientPin = { seq: latest.seq, headHash: latest.hash };
+    }
+
+    const res = await this.tracedRequest('POST', `/api/ledger/${encodeURIComponent(safeId)}/events`, body);
+    if (!res.ok) {
+      throw new Error(extractErrorMessage(res.json, `Failed to append event (${res.status})`));
+    }
+
+    const responseHash =
+      isPlainObject(res.json) && typeof res.json.hash === 'string' ? res.json.hash : hash;
+    const responseSeq =
+      isPlainObject(res.json) && typeof res.json.sequence_num === 'number' ? res.json.sequence_num : seq;
+
+    if (sigBundle) {
+      this.sessionSubmittedHashes.add(responseHash);
+    }
+
+    return {
+      ledgerId: safeId,
+      sequenceNum: responseSeq,
+      hash: responseHash,
+      signedOnSubmit: sigBundle !== null,
+    };
   }
 }

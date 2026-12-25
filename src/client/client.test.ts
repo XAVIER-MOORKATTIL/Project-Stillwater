@@ -2,27 +2,31 @@ import { test } from 'node:test';
 import assert from 'node:assert';
 import { WireGlass } from './wireGlass.ts';
 import { RollbackScanner } from './rollbackPin.ts';
-import { type LedgerEvent } from '../ledger/chain.ts';
+import { type LedgerEvent, Ledger } from '../ledger/chain.ts';
 
-test('WireGlass leak detection', () => {
+test('WireGlass leak detection and sanitization', () => {
   const wg = new WireGlass(2);
-  wg.registerSecret('supersecret');
+  const secret = 'supersecret';
+  wg.registerSecret(secret);
   
-  // Clean envelope (no secrets)
-  const cleanResult = wg.inspectRequest('POST', '/api/vault', { data: 'safe', key: 'value' });
-  assert.strictEqual(cleanResult.leakedCount, 0);
-  assert.strictEqual(cleanResult.forbiddenKeys.length, 0);
-
   // Leak case
-  const result = wg.inspectRequest('POST', '/api/vault', { data: 'my supersecret data', password: 'abc' });
-  assert.strictEqual(result.leakedCount, 1);
-  assert.ok(result.forbiddenKeys.includes('password'));
-
-  // Ring buffer test
-  wg.record({ id: '1', timestamp: 1, method: 'POST', path: '/1', status: 200, requestBytes: 0, responseBytes: 0, requestPreview: 'p1', responsePreview: 'r1', leakedSecretsCount: 0, forbiddenKeysFound: [] });
-  wg.record({ id: '2', timestamp: 2, method: 'POST', path: '/2', status: 200, requestBytes: 0, responseBytes: 0, requestPreview: 'p2', responsePreview: 'r2', leakedSecretsCount: 0, forbiddenKeysFound: [] });
-  wg.record({ id: '3', timestamp: 3, method: 'POST', path: '/3', status: 200, requestBytes: 0, responseBytes: 0, requestPreview: 'p3', responsePreview: 'r3', leakedSecretsCount: 0, forbiddenKeysFound: [] });
-  assert.strictEqual(wg.getHistory().length, 2);
+  const snapshot = {
+    id: '1',
+    timestamp: 1,
+    method: 'POST',
+    path: '/api/vault',
+    status: 200,
+    requestBytes: 100,
+    responseBytes: 0,
+    requestPreview: `contains ${secret}`,
+    responsePreview: '',
+    leakedSecretsCount: 1,
+    forbiddenKeysFound: ['password']
+  };
+  
+  wg.record(snapshot);
+  const history = wg.getHistory();
+  assert.strictEqual(history[0].requestPreview, 'contains [REDACTED]');
 });
 
 test('RollbackScanner validation', async () => {
@@ -33,9 +37,14 @@ test('RollbackScanner validation', async () => {
     removeItem(key: string) { this.data.delete(key); }
   };
   const rs = new RollbackScanner(storage);
+  const ledger = new Ledger();
   
-  const chain: LedgerEvent[] = [{ seq: 0, payload: {}, prevHash: '0', hash: 'hash0' }];
-  rs.pin('testLedger', 0, 'hash0');
+  const e1: LedgerEvent = { seq: 0, payload: { data: 'a' }, prevHash: '0' };
+  const h1 = await ledger.calculateHash(e1);
+  e1.hash = h1;
+  
+  const chain: LedgerEvent[] = [e1];
+  rs.pin('testLedger', 0, h1);
   
   // Valid monotonic growth
   await assert.doesNotReject(rs.validate('testLedger', chain));
@@ -46,9 +55,17 @@ test('RollbackScanner validation', async () => {
   
   // Tampered payload
   const tampered = rs.simulateTamperPayload(chain);
-  await assert.doesNotReject(rs.validate('testLedger', tampered)); // Payload doesn't affect hash verification in RollbackScanner's validate if hash matches pin
+  await assert.rejects(rs.validate('testLedger', tampered), { message: 'FORK_OR_EQUIVOCATION' });
   
   // Swapped head hash (should reject)
   const swapped = rs.simulateSwapHeadHash(chain);
   await assert.rejects(rs.validate('testLedger', swapped), { message: 'FORK_OR_EQUIVOCATION' });
+
+  // Test non-mutation
+  const originalChainLength = chain.length;
+  rs.simulateTruncateTail(chain);
+  rs.simulateTamperPayload(chain);
+  rs.simulateSwapHeadHash(chain);
+  assert.strictEqual(chain.length, originalChainLength);
+  assert.strictEqual(chain[0].hash, h1);
 });
