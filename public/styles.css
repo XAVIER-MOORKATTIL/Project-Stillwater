@@ -574,6 +574,11 @@ body {
   border: 0;
 }
 
+.session-ui .input {
+  min-width: 170px;
+}
+
+
 .is-hidden {
   display: none;
 }

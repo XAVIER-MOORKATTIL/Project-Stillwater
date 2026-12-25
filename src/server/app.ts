@@ -10,6 +10,7 @@ import { LedgerRepo, type ExternalSignatureInput } from '../db/ledgerRepo.ts';
 import { PolicyEngine } from '../policy/engine.ts';
 import { Ledger } from '../ledger/chain.ts';
 import type { KdfConfig } from '../vault/vault.ts';
+import { RateLimiter, getClientIp } from './rateLimit.ts';
 
 export type CallerContext = {
   ownerId: string;
@@ -22,11 +23,16 @@ export type AppConfig = {
   policyEngine: PolicyEngine;
   authService?: AuthService;
   resolveCaller?: (req: IncomingMessage) => CallerContext | null | Promise<CallerContext | null>;
+  isProduction?: boolean;
+  trustProxy?: boolean;
+  allowedOrigins?: string[];
+  healthCheck?: () => Promise<boolean>;
+  authRateLimit?: { loginMax?: number; registerMax?: number; accountFailMax?: number; windowMs?: number };
 };
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
 const VAULT_ALLOWED_FIELDS = new Set(['docId', 'ownerId', 'kdf', 'salt', 'wrappedDek', 'kekIv', 'dataIv', 'ciphertext']);
-const VAULT_FORBIDDEN_FIELDS = ['plaintext', 'password', 'body', 'data', 'secret'];
+const VAULT_FORBIDDEN_FIELDS = ['plaintext', 'password', 'body', 'data', 'secret', 'authPassword'];
 const AUTH_ALLOWED_FIELDS = new Set(['ownerId', 'authPassword']);
 const LEDGER_ALLOWED_FIELDS = new Set(['payload', 'signature', 'signerPublicKey', 'prevHash', 'clientPin', 'metadata']);
 
@@ -59,6 +65,16 @@ const STATIC_ASSETS = new Map<string, { relativePath: string; contentType: strin
   ['/dist/main.js', { relativePath: 'dist/main.js', contentType: 'text/javascript; charset=utf-8' }],
   ['/dist/kdf.worker.js', { relativePath: 'dist/kdf.worker.js', contentType: 'text/javascript; charset=utf-8' }],
 ]);
+
+function applyDefenseHeaders(res: ServerResponse, req: IncomingMessage, isProduction: boolean, trustProxy: boolean): void {
+  if (isProduction || AuthService.isSecureRequest(req, trustProxy)) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+}
 
 function applyAssetHeaders(res: ServerResponse): void {
   res.setHeader(
@@ -256,13 +272,44 @@ async function readBodyJson(req: IncomingMessage, res: ServerResponse): Promise<
 export function createApp(config: AppConfig) {
   const { vaultRepo, ledgerRepo, policyEngine, resolveCaller, authService } = config;
   const ledgerChain = new Ledger();
-  const isProduction = process.env.NODE_ENV === 'production';
+  const isProduction = config.isProduction ?? (process.env.NODE_ENV === 'production');
+  const trustProxy = config.trustProxy ?? (process.env.TRUST_PROXY === 'true');
+  const allowedOrigins = new Set((config.allowedOrigins ?? []).map((o) => o.trim().replace(/\/+$/, '')).filter(Boolean));
+
+  const authRateLimit = config.authRateLimit ?? { loginMax: 20, registerMax: 10, accountFailMax: 10, windowMs: 15 * 60 * 1000 };
+  const loginLimiter = new RateLimiter({ maxRequests: authRateLimit.loginMax ?? 20, windowMs: authRateLimit.windowMs ?? 15 * 60 * 1000 });
+  const registerLimiter = new RateLimiter({ maxRequests: authRateLimit.registerMax ?? 10, windowMs: authRateLimit.windowMs ?? 15 * 60 * 1000 });
+  const failLimiter = new RateLimiter({ maxRequests: authRateLimit.accountFailMax ?? 10, windowMs: authRateLimit.windowMs ?? 15 * 60 * 1000 });
 
   return http.createServer(async (req, res) => {
     try {
-      const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      const targetUrl = req.url || '/';
+      if (!targetUrl.startsWith('/')) throw new HttpError(400, 'Malformed request target');
+      let urlObj: URL;
+      try {
+        urlObj = new URL(targetUrl, 'http://localhost');
+      } catch {
+        throw new HttpError(400, 'Malformed request target');
+      }
       const pathname = urlObj.pathname;
       const method = req.method || 'GET';
+
+      if (pathname === '/healthz' && method === 'GET') {
+        applySecurityHeaders(res);
+        applyDefenseHeaders(res, req, isProduction, trustProxy);
+        if (config.healthCheck) {
+          try {
+            const ok = await config.healthCheck();
+            if (ok) sendJson(res, 200, { status: 'ok' });
+            else sendJson(res, 503, { status: 'degraded' });
+          } catch {
+            sendJson(res, 503, { status: 'degraded' });
+          }
+        } else {
+          sendJson(res, 200, { status: 'ok' });
+        }
+        return;
+      }
 
       const asset = STATIC_ASSETS.get(pathname);
       if (asset) {
@@ -272,7 +319,13 @@ export function createApp(config: AppConfig) {
         try {
           const content = await readFile(resolve(process.cwd(), 'public', asset.relativePath));
           applyAssetHeaders(res);
+          applyDefenseHeaders(res, req, isProduction, trustProxy);
           res.setHeader('Content-Type', asset.contentType);
+          res.setHeader('Content-Length', Buffer.byteLength(content));
+          if (method === 'HEAD') {
+            res.end();
+            return;
+          }
           res.end(content);
           return;
         } catch {
@@ -281,39 +334,81 @@ export function createApp(config: AppConfig) {
       }
 
       applySecurityHeaders(res);
+      applyDefenseHeaders(res, req, isProduction, trustProxy);
+
+      if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+        if (req.headers['sec-fetch-site'] === 'cross-site') {
+          throw new HttpError(403, 'Cross-site request blocked');
+        }
+        const origin = req.headers.origin;
+        if (origin) {
+          const normalizedOrigin = origin.replace(/\/+$/, '');
+          if (allowedOrigins.size > 0) {
+            if (!allowedOrigins.has(normalizedOrigin)) throw new HttpError(403, 'Invalid Origin');
+          } else {
+            if (!req.headers.host) throw new HttpError(403, 'Invalid Origin');
+            const proto = AuthService.isSecureRequest(req, trustProxy) ? 'https' : 'http';
+            const expected = `${proto}://${req.headers.host}`;
+            if (normalizedOrigin !== expected) throw new HttpError(403, 'Invalid Origin');
+          }
+        }
+      }
+
+      const secureCookie = isProduction || AuthService.isSecureRequest(req, trustProxy);
 
       if (authService) {
         if (pathname === '/api/auth/register' && method === 'POST') {
+          const clientIp = getClientIp(req, trustProxy);
+          const limit = registerLimiter.consume(clientIp);
+          if (!limit.allowed) {
+            res.setHeader('Retry-After', String(limit.retryAfterSec));
+            throw new HttpError(429, 'Too Many Requests');
+          }
+
           const body = await readBodyJson(req, res);
           assertAllowedFields(body, AUTH_ALLOWED_FIELDS);
           const ownerId = validateSafeId(body.ownerId, 'ownerId');
-          if (typeof body.authPassword !== 'string' || body.authPassword.length < 12) {
-            throw new HttpError(400, 'authPassword must be a string of at least 12 characters');
+          if (typeof body.authPassword !== 'string' || body.authPassword.length < 12 || body.authPassword.length > 256) {
+            throw new HttpError(400, 'authPassword must be a string between 12 and 256 characters');
           }
           try {
-            await authService.register(ownerId, body.authPassword);
+            const token = await authService.registerAndLogin(ownerId, body.authPassword);
+            res.setHeader('Set-Cookie', AuthService.serializeCookie(token, secureCookie));
+            sendJson(res, 201, { ownerId });
           } catch (regErr: unknown) {
             if (regErr instanceof Error && regErr.message === 'User already exists') {
               throw new HttpError(409, 'Account already exists');
             }
             throw regErr;
           }
-          const token = await authService.login(ownerId, body.authPassword);
-          res.setHeader('Set-Cookie', AuthService.serializeCookie(token, isProduction));
-          sendJson(res, 201, { ownerId });
           return;
         }
 
         if (pathname === '/api/auth/login' && method === 'POST') {
+          const clientIp = getClientIp(req, trustProxy);
+          const ipLimit = loginLimiter.consume(clientIp);
+          if (!ipLimit.allowed) {
+            res.setHeader('Retry-After', String(ipLimit.retryAfterSec));
+            throw new HttpError(429, 'Too Many Requests');
+          }
+
           const body = await readBodyJson(req, res);
           assertAllowedFields(body, AUTH_ALLOWED_FIELDS);
           const ownerId = validateSafeId(body.ownerId, 'ownerId');
-          if (typeof body.authPassword !== 'string' || !body.authPassword) {
+          
+          const accountLimit = failLimiter.consume(ownerId);
+          if (!accountLimit.allowed) {
+            res.setHeader('Retry-After', String(accountLimit.retryAfterSec));
+            throw new HttpError(429, 'Too Many Requests');
+          }
+
+          if (typeof body.authPassword !== 'string' || !body.authPassword || body.authPassword.length > 256) {
             throw new HttpError(400, 'Missing or invalid authPassword');
           }
           try {
             const token = await authService.login(ownerId, body.authPassword);
-            res.setHeader('Set-Cookie', AuthService.serializeCookie(token, isProduction));
+            failLimiter.reset(ownerId);
+            res.setHeader('Set-Cookie', AuthService.serializeCookie(token, secureCookie));
             sendJson(res, 200, { ownerId });
           } catch {
             throw new HttpError(401, 'Unauthorized');
@@ -323,7 +418,7 @@ export function createApp(config: AppConfig) {
 
         if (pathname === '/api/auth/logout' && method === 'POST') {
           await authService.logout(req);
-          res.setHeader('Set-Cookie', AuthService.serializeClearCookie(isProduction));
+          res.setHeader('Set-Cookie', AuthService.serializeClearCookie(secureCookie));
           sendJson(res, 200, { success: true });
           return;
         }
@@ -610,16 +705,14 @@ export function createApp(config: AppConfig) {
 
       throw new HttpError(404, 'Not Found');
     } catch (err: unknown) {
-      const statusCode = err instanceof HttpError ? err.statusCode : 500;
-      let message = err instanceof Error ? err.message : 'Internal Server Error';
-      if (
-        message.includes('MONGODB_URI') ||
-        message.includes('mongodb://') ||
-        message.includes('mongodb+srv://') ||
-        message.includes('at ')
-      ) {
+      const isHttpError = err instanceof HttpError;
+      const statusCode = isHttpError ? err.statusCode : 500;
+      let message = isHttpError ? err.message : 'Internal Server Error';
+
+      if (statusCode >= 500) {
         message = 'Internal Server Error';
       }
+
       if (!res.headersSent) {
         sendError(res, statusCode, message);
       }

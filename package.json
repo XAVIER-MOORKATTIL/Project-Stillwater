@@ -3,7 +3,14 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "build:client": "node scripts/build-client.mjs"
+    "build:client": "node scripts/build-client.mjs",
+    "build": "node scripts/build-client.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test src/**/*.test.ts",
+    "start": "node src/server/index.ts"
+  },
+  "engines": {
+    "node": ">=24.0.0"
   },
   "dependencies": {
     "canonicalize": "^5.1.0",

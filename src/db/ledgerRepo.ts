@@ -149,7 +149,7 @@ export class LedgerRepo {
       }
 
       try {
-        await this.collection.insertOne(doc);
+        await this.collection.insertOne({ ...doc });
         return doc;
       } catch (err: unknown) {
         if (isDuplicateKeyError(err)) {
@@ -173,7 +173,7 @@ export class LedgerRepo {
   }
 
   async getChain(ledgerId: string): Promise<LedgerDoc[]> {
-    return await this.collection.find({ ledger_id: ledgerId }).sort({ sequence_num: 1 }).toArray();
+    return await this.collection.find({ ledger_id: ledgerId }, { projection: { _id: 0 } }).sort({ sequence_num: 1 }).toArray();
   }
 
   async verifyChain(ledgerId: string, publicKey?: CryptoKey): Promise<boolean> {

@@ -78,7 +78,7 @@ const authPassInput = el('input', 'input', '');
 authPassInput.id = 'auth-password-input';
 authPassInput.type = 'password';
 authPassInput.autocomplete = 'current-password';
-authPassInput.placeholder = 'Account Password (min 12 chars)';
+authPassInput.placeholder = 'Password (12+ chars)';
 passAuthGroup.append(authPassLabel, authPassInput);
 
 const signInBtn = el('button', 'btn', 'Sign In');
