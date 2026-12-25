@@ -452,11 +452,20 @@ test('Phase 3 Thin Zero-Trust HTTP API Integration Tests', { skip: shouldSkip ? 
     assert.strictEqual(errJsonStr.includes('at '), false);
   });
   await t.test('Static assets served correctly with correct headers', async () => {
-    // Setup dummy files for testing
     const fs = await import('node:fs/promises');
-    await fs.writeFile('public/index.html', '<html></html>');
-    await fs.writeFile('public/styles.css', 'body {}');
-    
+    const created: string[] = [];
+    const ensureTempAsset = async (assetPath: string, dummyContent: string) => {
+      try {
+        await fs.access(assetPath);
+      } catch {
+        await fs.writeFile(assetPath, dummyContent);
+        created.push(assetPath);
+      }
+    };
+
+    await ensureTempAsset('public/index.html', '<html></html>');
+    await ensureTempAsset('public/styles.css', 'body {}');
+
     try {
       const res = await httpRequest('/');
       assert.strictEqual(res.status, 200);
@@ -467,8 +476,9 @@ test('Phase 3 Thin Zero-Trust HTTP API Integration Tests', { skip: shouldSkip ? 
       assert.strictEqual(cssRes.status, 200);
       assert.strictEqual(cssRes.headers['content-type'], 'text/css; charset=utf-8');
     } finally {
-      await fs.unlink('public/index.html').catch(() => {});
-      await fs.unlink('public/styles.css').catch(() => {});
+      for (const assetPath of created) {
+        await fs.unlink(assetPath).catch(() => {});
+      }
     }
   });
 

@@ -1,5 +1,4 @@
-import { VaultClient, createWorkerKdfDeriver, type VaultRecord } from './vaultClient.ts';
-import type { LedgerEvent } from '../ledger/chain.ts';
+import { VaultClient, createWorkerKdfDeriver, type ClientLedgerEvent, type VaultRecord } from './vaultClient.ts';
 
 function getAppRoot(): HTMLElement {
   const el = document.getElementById('app');
@@ -36,12 +35,12 @@ const kdfDeriver = createWorkerKdfDeriver(worker);
 const client = new VaultClient(localStorage, { kdfDeriver });
 
 let activeLedgerId = 'stillwater-audit-log';
-let verifiedChain: LedgerEvent[] = [];
-let displayedChain: LedgerEvent[] = [];
+let verifiedChain: ClientLedgerEvent[] = [];
+let displayedChain: ClientLedgerEvent[] = [];
 let alarmTailSeq: number | null = null;
 let glassVisible = true;
 
-// ---- 1. Header & Key-State Telemetry Bar ----
+// ---- 1. Header & Session Auth Bar ----
 const header = el('header', 'surface telemetry-bar');
 
 const brandGroup = el('div', 'brand-group');
@@ -50,6 +49,52 @@ brandGroup.append(
   el('p', 'brand-subtitle', 'Verifiable Glass Vault · Client-Side Zero-Knowledge')
 );
 
+// Session UI Container
+const sessionUi = el('div', 'session-ui');
+
+// Authenticated view
+const authBadge = el('div', 'auth-badge is-hidden');
+const authBadgeText = el('span', 'signed-in-as', '');
+const signOutBtn = el('button', 'btn', 'Sign Out');
+signOutBtn.type = 'button';
+authBadge.append(authBadgeText, signOutBtn);
+
+// Auth form
+const authForm = el('form', 'inline-form');
+const ownerGroup = el('div', 'field-group');
+const ownerLabel = el('label', 'sr-only', 'Owner ID');
+ownerLabel.htmlFor = 'auth-owner-input';
+const ownerInput = el('input', 'input', '');
+ownerInput.id = 'auth-owner-input';
+ownerInput.type = 'text';
+ownerInput.autocomplete = 'username';
+ownerInput.placeholder = 'Owner ID';
+ownerGroup.append(ownerLabel, ownerInput);
+
+const passAuthGroup = el('div', 'field-group');
+const authPassLabel = el('label', 'sr-only', 'Account Password');
+authPassLabel.htmlFor = 'auth-password-input';
+const authPassInput = el('input', 'input', '');
+authPassInput.id = 'auth-password-input';
+authPassInput.type = 'password';
+authPassInput.autocomplete = 'current-password';
+authPassInput.placeholder = 'Account Password (min 12 chars)';
+passAuthGroup.append(authPassLabel, authPassInput);
+
+const signInBtn = el('button', 'btn', 'Sign In');
+signInBtn.type = 'submit';
+const registerBtn = el('button', 'btn btn-primary', 'Create Account');
+registerBtn.type = 'button';
+authForm.append(ownerGroup, passAuthGroup, signInBtn, registerBtn);
+
+const authNotice = el(
+  'p',
+  'note-line auth-notice',
+  'Account password authenticates your server session only — keep it separate from your vault master passphrase.'
+);
+
+sessionUi.append(authBadge, authForm, authNotice);
+
 const telemetryMetrics = el('div', 'telemetry-metrics');
 const statusBadge = el('span', 'status-badge state-locked', 'LOCKED');
 const workerReadout = el('span', 'telemetry-chip', 'Argon2id: Idle');
@@ -57,24 +102,14 @@ const pinReadout = el('span', 'telemetry-chip', 'Pinned Head: unpinned');
 telemetryMetrics.append(statusBadge, workerReadout, pinReadout);
 
 const telemetryControls = el('div', 'telemetry-controls');
-const ownerWrap = el('div', 'dev-owner-wrap');
-const ownerLabel = el('label', 'dev-owner-label', 'Dev-only ownerId (until Phase 5 auth)');
-ownerLabel.htmlFor = 'owner-id-input';
-const ownerInput = el('input', 'input input-mono');
-ownerInput.id = 'owner-id-input';
-ownerInput.type = 'text';
-ownerInput.value = client.getOwnerId();
-ownerInput.placeholder = 'local-dev-user';
-ownerWrap.append(ownerLabel, ownerInput);
-
 const toggleGlassBtn = el('button', 'btn', 'Hide Wire Glass');
 toggleGlassBtn.type = 'button';
-
 const wipeBtn = el('button', 'btn btn-danger', 'Lock & Wipe RAM');
 wipeBtn.type = 'button';
+telemetryControls.append(toggleGlassBtn, wipeBtn);
 
-telemetryControls.append(ownerWrap, toggleGlassBtn, wipeBtn);
-header.append(brandGroup, telemetryMetrics, telemetryControls);
+header.append(brandGroup, sessionUi, telemetryMetrics, telemetryControls);
+
 
 // ---- Layout Shell ----
 const layout = el('div', 'workspace-layout');
@@ -91,6 +126,12 @@ vaultHeader.append(
 const vaultStack = el('div', 'section-stack');
 
 const unlockForm = el('form', 'inline-form');
+const vaultUsernameInput = el('input', 'sr-only');
+vaultUsernameInput.type = 'text';
+vaultUsernameInput.autocomplete = 'username';
+vaultUsernameInput.tabIndex = -1;
+vaultUsernameInput.setAttribute('aria-hidden', 'true');
+unlockForm.append(vaultUsernameInput);
 const passGroup = el('div', 'field-group');
 const passLabel = el('label', 'field-label', 'Master Passphrase');
 passLabel.htmlFor = 'passphrase-input';
@@ -266,6 +307,28 @@ function renderStatusBar(): void {
     : `Pinned Head (${activeLedgerId}): unpinned`;
 }
 
+function renderSession(): void {
+  const ownerId = client.getAuthenticatedOwnerId();
+  const ledgerPanel = ledgerLoadForm.closest('section');
+  vaultUsernameInput.value = ownerId ?? '';
+
+  if (ownerId) {
+    authBadge.classList.remove('is-hidden');
+    authBadgeText.textContent = `Signed in as ${ownerId}`;
+    authForm.classList.add('is-hidden');
+    authNotice.classList.add('is-hidden');
+    vaultSection.classList.remove('is-hidden');
+    ledgerPanel?.classList.remove('is-hidden');
+  } else {
+    authBadge.classList.add('is-hidden');
+    authBadgeText.textContent = '';
+    authForm.classList.remove('is-hidden');
+    authNotice.classList.remove('is-hidden');
+    vaultSection.classList.add('is-hidden');
+    ledgerPanel?.classList.add('is-hidden');
+  }
+}
+
 function renderRecords(): void {
   const state = client.getState();
   if (state !== 'unlocked') {
@@ -320,12 +383,31 @@ function renderLedger(): void {
     const node = el('article', isAlarmNode ? 'ledger-node node-alarm' : 'ledger-node');
 
     const top = el('div', 'ledger-node-top');
-    const sigLabel = evt.signature
-      ? 'Ed25519: signature attached'
-      : client.wasSignedInSession(evt.hash)
-        ? 'Ed25519: verified on submit (not persisted server-side yet)'
-        : 'Ed25519: unsigned on server';
-    top.append(el('span', '', `seq #${evt.seq}`), el('span', '', isAlarmNode ? 'INTEGRITY ALARM' : sigLabel));
+    let sigBadgeText = 'Ed25519: Unsigned';
+    let sigBadgeClass = 'sig-badge sig-unsigned';
+
+    if (evt.signature && evt.signerPublicKey) {
+      const pubFp = shortHash(evt.signerPublicKey);
+      const sigFp = shortHash(evt.signature);
+      if (evt.verificationStatus === 'verified') {
+        sigBadgeText = `Ed25519 Verified · key ${pubFp} · sig ${sigFp}`;
+        sigBadgeClass = 'sig-badge sig-verified';
+      } else if (evt.verificationStatus === 'invalid') {
+        sigBadgeText = `Signature Invalid · key ${pubFp} · sig ${sigFp}`;
+        sigBadgeClass = 'sig-badge sig-invalid';
+      } else {
+        sigBadgeText = `Ed25519 Stored · key ${pubFp} · sig ${sigFp}`;
+        sigBadgeClass = 'sig-badge sig-unsigned';
+      }
+    } else if (evt.signature) {
+      sigBadgeText = `Signature stored (no pubkey) · sig ${shortHash(evt.signature)}`;
+      sigBadgeClass = 'sig-badge sig-unsigned';
+    }
+
+    top.append(
+      el('span', '', `seq #${evt.seq}`),
+      el('span', isAlarmNode ? 'sig-badge sig-invalid' : sigBadgeClass, isAlarmNode ? 'INTEGRITY ALARM' : sigBadgeText)
+    );
 
     const hashLine = el('div', 'ledger-hash', `${shortHash(evt.prevHash)} -> ${evt.hash ?? '—'}`);
     const payloadText = typeof evt.payload === 'string' ? evt.payload : JSON.stringify(evt.payload);
@@ -395,6 +477,7 @@ function renderWireGlass(): void {
 
 function renderAll(): void {
   renderStatusBar();
+  renderSession();
   renderRecords();
   renderLedger();
   renderWireGlass();
@@ -411,18 +494,24 @@ function clearAlarm(): void {
   alarmTailSeq = null;
 }
 
-function syncOwnerId(): boolean {
-  try {
-    client.setOwnerId(ownerInput.value);
-    return true;
-  } catch (err: unknown) {
-    setNotice(vaultNotice, err instanceof Error ? err.message : 'Invalid ownerId', 'error');
-    return false;
-  }
+async function handleSessionExpired(err: unknown): Promise<boolean> {
+  const msg = err instanceof Error ? err.message : '';
+  if (!/\b401\b|Unauthorized/i.test(msg)) return false;
+  const stillValid = await client.checkSession();
+  if (stillValid) return false;
+
+  client.lock();
+  passInput.value = '';
+  verifiedChain = [];
+  displayedChain = [];
+  clearAlarm();
+  setNotice(authNotice, 'Session expired or signed out. Please sign in again (rollback pins remain intact).', 'error');
+  renderAll();
+  return true;
 }
 
 async function refreshLedger(): Promise<void> {
-  if (!syncOwnerId()) return;
+  if (!client.getAuthenticatedOwnerId()) return;
   const candidate = ledgerIdInput.value.trim();
   if (!candidate) {
     setNotice(ledgerNotice, 'Ledger ID cannot be empty.', 'error');
@@ -443,6 +532,7 @@ async function refreshLedger(): Promise<void> {
       'ok'
     );
   } catch (err: unknown) {
+    if (await handleSessionExpired(err)) return;
     const msg = err instanceof Error ? err.message : 'Ledger verification failed';
     if (msg === 'ROLLBACK_DETECTED' || msg === 'FORK_OR_EQUIVOCATION') {
       showAlarm(msg, 'Server ledger response failed localStorage rollback / RFC 8785 verification.');
@@ -492,8 +582,75 @@ async function runSimulation(mode: 'truncate' | 'tamper' | 'swap'): Promise<void
 }
 
 // ---- Event Wiring ----
-ownerInput.addEventListener('change', () => {
-  syncOwnerId();
+async function submitAuth(mode: 'login' | 'register'): Promise<void> {
+  const ownerId = ownerInput.value.trim();
+  const authPassword = authPassInput.value;
+  authPassInput.value = '';
+
+  if (!ownerId || !authPassword) {
+    setNotice(authNotice, 'Enter both an Owner ID and an Account Password.', 'error');
+    return;
+  }
+  if (mode === 'register' && authPassword.length < 12) {
+    setNotice(authNotice, 'Account password must be at least 12 characters.', 'error');
+    return;
+  }
+
+  signInBtn.disabled = true;
+  registerBtn.disabled = true;
+  setNotice(authNotice, mode === 'register' ? 'Creating account…' : 'Signing in…', 'neutral');
+
+  try {
+    if (mode === 'register') {
+      await client.register(ownerId, authPassword);
+    } else {
+      await client.login(ownerId, authPassword);
+    }
+    setNotice(
+      authNotice,
+      'Account password authenticates your server session only — keep it separate from your vault master passphrase.',
+      'neutral'
+    );
+    renderAll();
+    await refreshLedger();
+  } catch (err: unknown) {
+    setNotice(authNotice, err instanceof Error ? err.message : 'Authentication failed.', 'error');
+    renderAll();
+  } finally {
+    signInBtn.disabled = false;
+    registerBtn.disabled = false;
+  }
+}
+
+authForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  void submitAuth('login');
+});
+
+registerBtn.addEventListener('click', () => {
+  void submitAuth('register');
+});
+
+signOutBtn.addEventListener('click', async () => {
+  signOutBtn.disabled = true;
+  try {
+    await client.logout();
+  } finally {
+    signOutBtn.disabled = false;
+    passInput.value = '';
+    authPassInput.value = '';
+    docIdInput.value = '';
+    titleInput.value = '';
+    bodyInput.value = '';
+    searchInput.value = '';
+    eventInput.value = '';
+    verifiedChain = [];
+    displayedChain = [];
+    clearAlarm();
+    setNotice(authNotice, 'Signed out and RAM wiped. Persistent ledger rollback pins remain intact.', 'neutral');
+    setNotice(vaultNotice, 'Vault is locked. Enter a passphrase to fetch and decrypt your envelopes locally.', 'neutral');
+    renderAll();
+  }
 });
 
 toggleGlassBtn.addEventListener('click', () => {
@@ -519,7 +676,6 @@ wipeBtn.addEventListener('click', () => {
 
 unlockForm.addEventListener('submit', async (event) => {
   event.preventDefault();
-  if (!syncOwnerId()) return;
 
   const password = passInput.value;
   passInput.value = '';
@@ -547,6 +703,7 @@ unlockForm.addEventListener('submit', async (event) => {
       setNotice(vaultNotice, `Decrypted ${result.unlockedCount} envelope(s) locally in RAM.`, 'ok');
     }
   } catch (err: unknown) {
+    if (await handleSessionExpired(err)) return;
     setNotice(vaultNotice, err instanceof Error ? err.message : 'Unlock failed.', 'error');
   } finally {
     unlockBtn.disabled = false;
@@ -556,7 +713,6 @@ unlockForm.addEventListener('submit', async (event) => {
 
 storeForm.addEventListener('submit', async (event) => {
   event.preventDefault();
-  if (!syncOwnerId()) return;
 
   const title = titleInput.value;
   const body = bodyInput.value;
@@ -570,6 +726,7 @@ storeForm.addEventListener('submit', async (event) => {
     bodyInput.value = '';
     setNotice(vaultNotice, `Encrypted locally and stored ciphertext envelope '${saved.docId}'.`, 'ok');
   } catch (err: unknown) {
+    if (await handleSessionExpired(err)) return;
     setNotice(vaultNotice, err instanceof Error ? err.message : 'Encrypt & store failed.', 'error');
   } finally {
     storeBtn.disabled = false;
@@ -588,7 +745,6 @@ ledgerLoadForm.addEventListener('submit', async (event) => {
 
 appendForm.addEventListener('submit', async (event) => {
   event.preventDefault();
-  if (!syncOwnerId()) return;
 
   const raw = eventInput.value.trim();
   if (!raw) {
@@ -620,6 +776,7 @@ appendForm.addEventListener('submit', async (event) => {
       : 'Appended without Ed25519 (not supported in this browser).';
     setNotice(ledgerNotice, `Appended seq #${appended.sequenceNum} (${shortHash(appended.hash)}). ${sigMsg}`, 'ok');
   } catch (err: unknown) {
+    if (await handleSessionExpired(err)) return;
     setNotice(ledgerNotice, err instanceof Error ? err.message : 'Append failed.', 'error');
     renderAll();
   } finally {
@@ -643,5 +800,19 @@ resetChainBtn.addEventListener('click', () => {
   renderLedger();
 });
 
+async function bootSession(): Promise<void> {
+  try {
+    const ownerId = await client.checkSession();
+    if (ownerId) {
+      renderAll();
+      await refreshLedger();
+      return;
+    }
+  } catch {
+    // Stay signed out if session probe fails
+  }
+  renderAll();
+}
+
 renderAll();
-void refreshLedger();
+void bootSession();

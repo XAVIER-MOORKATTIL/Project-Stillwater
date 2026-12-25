@@ -15,6 +15,7 @@ export type ExchangeSnapshot = {
 export class WireGlass {
   private buffer: ExchangeSnapshot[] = [];
   private secrets: Set<string> = new Set();
+  private authSecrets: Set<string> = new Set();
   private maxEntries: number;
 
   constructor(maxEntries: number = 25) {
@@ -29,13 +30,25 @@ export class WireGlass {
     }
   }
 
+  registerAuthSecret(secret: string) {
+    if (secret && secret.length >= 4) {
+      this.authSecrets.add(secret);
+      this.authSecrets.add(secret.toLowerCase());
+      this.authSecrets.add(secret.toUpperCase());
+    }
+  }
+
   clear() {
     this.buffer = [];
     this.secrets.clear();
+    this.authSecrets.clear();
   }
 
   inspectRequest(method: string, path: string, body: unknown): { leakedCount: number; forbiddenKeys: string[] } {
-    const forbiddenKeys = ['plaintext', 'password', 'dek', 'privateKey', 'passphrase'];
+    const isAuthRoute = path.startsWith('/api/auth/');
+    const forbiddenKeys = isAuthRoute
+      ? ['plaintext', 'dek', 'privateKey', 'passphrase']
+      : ['plaintext', 'password', 'dek', 'privateKey', 'passphrase', 'authPassword'];
     const foundForbidden: string[] = [];
 
     // Check for forbidden keys
@@ -50,10 +63,21 @@ export class WireGlass {
 
     // Check for leaked secrets
     let leakedCount = 0;
-    const bodyStr = JSON.stringify(body);
+    const bodyStr = body !== undefined ? JSON.stringify(body) : '';
+    
+    // Always check standard vault secrets
     for (const secret of this.secrets) {
       if (bodyStr.includes(secret)) {
         leakedCount++;
+      }
+    }
+
+    // Only check authSecrets if NOT on an auth route
+    if (!isAuthRoute) {
+      for (const secret of this.authSecrets) {
+        if (bodyStr.includes(secret)) {
+          leakedCount++;
+        }
       }
     }
 
@@ -62,11 +86,14 @@ export class WireGlass {
 
   record(snapshot: ExchangeSnapshot) {
     const sanitizedSnapshot = { ...snapshot };
-    for (const secret of this.secrets) {
+    
+    const allSecrets = [...this.secrets, ...this.authSecrets];
+    for (const secret of allSecrets) {
       if (sanitizedSnapshot.requestPreview.includes(secret)) {
         sanitizedSnapshot.requestPreview = sanitizedSnapshot.requestPreview.split(secret).join('[REDACTED]');
       }
     }
+    
     this.buffer.unshift(sanitizedSnapshot);
     if (this.buffer.length > this.maxEntries) {
       this.buffer.pop();

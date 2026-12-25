@@ -178,12 +178,18 @@ function parseWireEnvelope(val: unknown): WireVaultEnvelope {
   };
 }
 
-function parseLedgerEvents(val: unknown): LedgerEvent[] {
+export type ClientLedgerEvent = LedgerEvent & {
+  signature?: string;
+  signerPublicKey?: string;
+  verificationStatus?: 'verified' | 'invalid' | 'unsigned';
+};
+
+function parseLedgerEvents(val: unknown): ClientLedgerEvent[] {
   if (!isPlainObject(val) || !Array.isArray(val.events)) {
     throw new Error('Invalid ledger response payload');
   }
 
-  const out: LedgerEvent[] = [];
+  const out: ClientLedgerEvent[] = [];
   for (const item of val.events) {
     if (!isPlainObject(item)) {
       throw new Error('Invalid ledger event entry');
@@ -195,7 +201,7 @@ function parseLedgerEvents(val: unknown): LedgerEvent[] {
     if (typeof item.prevHash !== 'string' || typeof item.hash !== 'string') {
       throw new Error('Ledger event missing hash chain fields');
     }
-    const mapped: LedgerEvent = {
+    const mapped: ClientLedgerEvent = {
       seq,
       payload: item.payload,
       prevHash: item.prevHash,
@@ -204,10 +210,14 @@ function parseLedgerEvents(val: unknown): LedgerEvent[] {
     if (typeof item.signature === 'string') {
       mapped.signature = item.signature;
     }
+    if (typeof item.signerPublicKey === 'string') {
+      mapped.signerPublicKey = item.signerPublicKey;
+    }
     out.push(mapped);
   }
   return out;
 }
+
 
 function extractErrorMessage(parsed: unknown, fallback: string): string {
   if (isPlainObject(parsed) && typeof parsed.error === 'string' && parsed.error.trim()) {
@@ -328,7 +338,7 @@ export class VaultClient {
   private fallbackVault: Vault | null = null;
 
   private state: ClientState = 'locked';
-  private ownerId: string;
+  private authenticatedOwnerId: string | null = null;
   private sessionPassword: string | null = null;
   private decryptedEntries: VaultRecord[] = [];
   private failedDecryptCount = 0;
@@ -343,8 +353,91 @@ export class VaultClient {
     this.ledger = new Ledger();
     this.fetchFn = options.fetchFn ?? ((input: string, init?: RequestInit) => globalThis.fetch(input, init));
     this.kdfDeriver = options.kdfDeriver ?? null;
-    this.ownerId = options.ownerId?.trim() || 'local-dev-user';
   }
+
+
+  async verifyEventSignature(event: ClientLedgerEvent): Promise<'verified' | 'invalid' | 'unsigned'> {
+    if (!event.signature || !event.signerPublicKey || !event.hash) return 'unsigned';
+    try {
+      const rawPub = base64ToBytes(event.signerPublicKey, 'signerPublicKey');
+      if (rawPub.length !== 32) return 'invalid';
+
+      let sig: Uint8Array<ArrayBuffer>;
+      if (/^[0-9a-f]{128}$/i.test(event.signature)) {
+        sig = new Uint8Array(new ArrayBuffer(64));
+        for (let i = 0; i < 64; i++) {
+          sig[i] = parseInt(event.signature.slice(i * 2, i * 2 + 2), 16);
+        }
+      } else {
+        sig = base64ToBytes(event.signature, 'signature');
+        if (sig.length !== 64) return 'invalid';
+      }
+
+      const pubKey = await globalThis.crypto.subtle.importKey(
+        'raw',
+        rawPub,
+        { name: 'Ed25519' },
+        false,
+        ['verify']
+      );
+      const valid = await globalThis.crypto.subtle.verify(
+        { name: 'Ed25519' },
+        pubKey,
+        sig,
+        new TextEncoder().encode(event.hash)
+      );
+      return valid ? 'verified' : 'invalid';
+    } catch {
+      return 'invalid';
+    }
+  }
+
+  getAuthenticatedOwnerId(): string | null {
+    return this.authenticatedOwnerId;
+  }
+
+  async checkSession(): Promise<string | null> {
+    const res = await this.tracedRequest('GET', '/api/auth/session');
+    if (res.ok && isPlainObject(res.json) && typeof res.json.ownerId === 'string') {
+      this.authenticatedOwnerId = res.json.ownerId;
+      return res.json.ownerId;
+    }
+    this.authenticatedOwnerId = null;
+    return null;
+  }
+
+  async register(ownerId: string, authPassword: string): Promise<string> {
+    const id = validateSafeId(ownerId, 'ownerId');
+    if (authPassword.length < 12) throw new Error('Password must be at least 12 chars');
+    this.wireGlass.registerAuthSecret(authPassword);
+
+    const res = await this.tracedRequest('POST', '/api/auth/register', { ownerId: id, authPassword });
+    if (!res.ok) throw new Error(extractErrorMessage(res.json, 'Registration failed'));
+    
+    this.authenticatedOwnerId = id;
+    return id;
+  }
+
+  async login(ownerId: string, authPassword: string): Promise<string> {
+    const id = validateSafeId(ownerId, 'ownerId');
+    this.wireGlass.registerAuthSecret(authPassword);
+
+    const res = await this.tracedRequest('POST', '/api/auth/login', { ownerId: id, authPassword });
+    if (!res.ok) throw new Error(extractErrorMessage(res.json, 'Login failed'));
+    
+    this.authenticatedOwnerId = id;
+    return id;
+  }
+
+  async logout(): Promise<void> {
+    try {
+      await this.tracedRequest('POST', '/api/auth/logout');
+    } finally {
+      this.authenticatedOwnerId = null;
+      this.lock();
+    }
+  }
+
 
   private getFallbackVault(): Vault {
     if (!this.fallbackVault) {
@@ -355,67 +448,6 @@ export class VaultClient {
 
   getState(): ClientState {
     return this.state;
-  }
-
-  getOwnerId(): string {
-    return this.ownerId;
-  }
-
-  setOwnerId(ownerId: string): string {
-    const valid = validateSafeId(ownerId, 'ownerId');
-    this.ownerId = valid;
-    return valid;
-  }
-
-  getLastKdfMetrics(): KdfMetrics | null {
-    return this.lastKdfMetrics ? { ...this.lastKdfMetrics } : null;
-  }
-
-  getRecords(): VaultRecord[] {
-    return this.decryptedEntries.map((entry) => ({ ...entry }));
-  }
-
-  getFailedDecryptCount(): number {
-    return this.failedDecryptCount;
-  }
-
-  getTotalRequestBytes(): number {
-    return this.totalRequestBytes;
-  }
-
-  wasSignedInSession(hash: string | undefined): boolean {
-    return typeof hash === 'string' && this.sessionSubmittedHashes.has(hash);
-  }
-
-  lock(): void {
-    this.state = 'locked';
-    this.sessionPassword = null;
-    this.decryptedEntries = [];
-    this.failedDecryptCount = 0;
-    this.lastKdfMetrics = null;
-    this.signingKeyPair = null;
-    this.sessionSubmittedHashes.clear();
-    this.totalRequestBytes = 0;
-    this.wireGlass.clear();
-  }
-
-  search(query: string): VaultRecord[] {
-    if (this.state !== 'unlocked') {
-      return [];
-    }
-    const q = query.trim().toLowerCase();
-    if (!q) {
-      return this.getRecords();
-    }
-    return this.decryptedEntries
-      .filter((entry) => {
-        return (
-          entry.docId.toLowerCase().includes(q) ||
-          entry.title.toLowerCase().includes(q) ||
-          entry.body.toLowerCase().includes(q)
-        );
-      })
-      .map((entry) => ({ ...entry }));
   }
 
   private async tracedRequest(
@@ -430,10 +462,8 @@ export class VaultClient {
         ? this.wireGlass.inspectRequest(method, path, body)
         : { leakedCount: 0, forbiddenKeys: [] };
 
-    const headers: Record<string, string> = {
-      'x-owner-id': this.ownerId,
-    };
-    const init: RequestInit = { method, headers };
+    const headers: Record<string, string> = {};
+    const init: RequestInit = { method, headers, credentials: 'same-origin' };
 
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
@@ -490,6 +520,58 @@ export class VaultClient {
 
     return { status: response.status, ok: response.ok, json: parsed };
   }
+  getLastKdfMetrics(): KdfMetrics | null {
+    return this.lastKdfMetrics ? { ...this.lastKdfMetrics } : null;
+  }
+
+  getRecords(): VaultRecord[] {
+    return this.decryptedEntries.map((entry) => ({ ...entry }));
+  }
+
+  getFailedDecryptCount(): number {
+    return this.failedDecryptCount;
+  }
+
+  getTotalRequestBytes(): number {
+    return this.totalRequestBytes;
+  }
+
+  wasSignedInSession(hash: string | undefined): boolean {
+    return typeof hash === 'string' && this.sessionSubmittedHashes.has(hash);
+  }
+
+  lock(): void {
+    this.state = 'locked';
+    this.sessionPassword = null;
+    this.decryptedEntries = [];
+    this.failedDecryptCount = 0;
+    this.lastKdfMetrics = null;
+    this.signingKeyPair = null;
+    this.sessionSubmittedHashes.clear();
+    this.totalRequestBytes = 0;
+    this.wireGlass.clear();
+  }
+
+  search(query: string): VaultRecord[] {
+    if (this.state !== 'unlocked') {
+      return [];
+    }
+    const q = query.trim().toLowerCase();
+    if (!q) {
+      return this.getRecords();
+    }
+    return this.decryptedEntries
+      .filter((entry) => {
+        return (
+          entry.docId.toLowerCase().includes(q) ||
+          entry.title.toLowerCase().includes(q) ||
+          entry.body.toLowerCase().includes(q)
+        );
+      })
+      .map((entry) => ({ ...entry }));
+  }
+
+
 
   private async encryptEnvelope(plaintext: string, password: string): Promise<BinaryVaultEnvelope> {
     if (!this.kdfDeriver) {
@@ -672,7 +754,6 @@ export class VaultClient {
 
     const wirePayload: Record<string, unknown> = {
       docId,
-      ownerId: this.ownerId,
       kdf: encrypted.kdf,
       salt: bytesToBase64(encrypted.salt),
       wrappedDek: bytesToBase64(encrypted.wrappedDek),
@@ -691,7 +772,7 @@ export class VaultClient {
     return record;
   }
 
-  async loadAndVerifyLedger(ledgerId: string): Promise<{ events: LedgerEvent[]; pin: RollbackPin | null }> {
+  async loadAndVerifyLedger(ledgerId: string): Promise<{ events: ClientLedgerEvent[]; pin: RollbackPin | null }> {
     const safeId = validateSafeId(ledgerId, 'ledgerId');
     const res = await this.tracedRequest('GET', `/api/ledger/${encodeURIComponent(safeId)}/events`);
     if (!res.ok) {
@@ -699,6 +780,9 @@ export class VaultClient {
     }
 
     const events = parseLedgerEvents(res.json);
+    for (const event of events) {
+      event.verificationStatus = await this.verifyEventSignature(event);
+    }
     const pin = await this.rollbackScanner.verifyAndPin(safeId, events);
     return { events, pin };
   }
