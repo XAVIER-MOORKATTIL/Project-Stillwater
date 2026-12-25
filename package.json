@@ -2,6 +2,9 @@
   "name": "stillwater",
   "version": "0.1.0",
   "type": "module",
+  "scripts": {
+    "build:client": "node scripts/build-client.mjs"
+  },
   "dependencies": {
     "canonicalize": "^5.1.0",
     "hash-wasm": "^4.13.0",
@@ -9,6 +12,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
+    "esbuild": "0.28.2",
     "fast-check": "^5.0.1",
     "typescript": "^7.1.2"
   }

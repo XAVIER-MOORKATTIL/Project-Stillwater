@@ -451,4 +451,131 @@ test('Phase 3 Thin Zero-Trust HTTP API Integration Tests', { skip: shouldSkip ? 
     assert.strictEqual(errJsonStr.includes('mongodb+srv://'), false);
     assert.strictEqual(errJsonStr.includes('at '), false);
   });
+  await t.test('Static assets served correctly with correct headers', async () => {
+    // Setup dummy files for testing
+    const fs = await import('node:fs/promises');
+    await fs.writeFile('public/index.html', '<html></html>');
+    await fs.writeFile('public/styles.css', 'body {}');
+    
+    try {
+      const res = await httpRequest('/');
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.headers['content-security-policy'], "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+      assert.strictEqual(res.headers['content-type'], 'text/html; charset=utf-8');
+
+      const cssRes = await httpRequest('/styles.css');
+      assert.strictEqual(cssRes.status, 200);
+      assert.strictEqual(cssRes.headers['content-type'], 'text/css; charset=utf-8');
+    } finally {
+      await fs.unlink('public/index.html').catch(() => {});
+      await fs.unlink('public/styles.css').catch(() => {});
+    }
+  });
+
+  await t.test('Path traversal attempts return 404', async () => {
+    const attempts = ['/.env', '/../.env', '/%2e%2e/.env', '/dist/../../package.json', '/constructor', '/__proto__'];
+    for (const path of attempts) {
+      const res = await httpRequest(path);
+      assert.strictEqual(res.status, 404, `Path ${path} should be 404`);
+    }
+  });
+
+  await t.test('GET /api/vault lists only caller envelopes', async () => {
+    const ownerId1 = `user-list-a-${Date.now()}`;
+    const ownerId2 = `user-list-b-${Date.now()}`;
+    const docId1 = `vault-user1-${Date.now()}`;
+    const docId2 = `vault-user2-${Date.now()}`;
+
+    // Store for user-1
+    const postRes1 = await httpRequest('/api/vault', {
+      method: 'POST',
+      headers: { 'x-owner-id': ownerId1 },
+      body: {
+        docId: docId1,
+        ownerId: ownerId1,
+        kdf: { memorySize: 1024, iterations: 1, parallelism: 1, hashLength: 16 },
+        salt: 'AA==',
+        wrappedDek: 'BB==',
+        kekIv: 'AAAAAAAAAAAAAAAA',
+        dataIv: 'AAAAAAAAAAAAAAAA',
+        ciphertext: 'EE=='
+      }
+    });
+    assert.strictEqual(postRes1.status, 200, 'POST /api/vault for user 1 should succeed');
+
+    // Store for user-2
+    const postRes2 = await httpRequest('/api/vault', {
+      method: 'POST',
+      headers: { 'x-owner-id': ownerId2 },
+      body: {
+        docId: docId2,
+        ownerId: ownerId2,
+        kdf: { memorySize: 1024, iterations: 1, parallelism: 1, hashLength: 16 },
+        salt: 'AA==',
+        wrappedDek: 'BB==',
+        kekIv: 'AAAAAAAAAAAAAAAA',
+        dataIv: 'AAAAAAAAAAAAAAAA',
+        ciphertext: 'EE=='
+      }
+    });
+    assert.strictEqual(postRes2.status, 200, 'POST /api/vault for user 2 should succeed');
+
+    // Verify user-1 sees only their own
+    const res1 = await httpRequest('/api/vault', {
+      headers: { 'x-owner-id': ownerId1 }
+    });
+    assert.strictEqual(res1.status, 200);
+    
+    // Runtime type guard
+    const body = res1.body;
+    if (!body || typeof body !== 'object' || !('items' in body) || !Array.isArray(body.items)) {
+      assert.fail('Response body should have items array');
+    }
+    const items = (body as { items: Array<{ docId: string }> }).items;
+    
+    assert.ok(items.some(i => i.docId === docId1), 'Should contain docId1');
+    assert.ok(!items.some(i => i.docId === docId2), 'Should NOT contain docId2');
+    assert.ok(items.every(i => !('plaintext' in i || 'password' in i)), 'Should not contain plaintext or password');
+  });
+
+  await t.test('GET /api/vault returns 403 when policy denies read', async () => {
+    const restrictivePolicyEngine = new PolicyEngine([
+      { effect: 'deny', action: 'read', resource: 'vault:*' }
+    ]);
+    
+    const server = createApp({
+      vaultRepo,
+      ledgerRepo,
+      policyEngine: restrictivePolicyEngine,
+      resolveCaller: () => ({ ownerId: 'user-restricted' })
+    });
+
+    const getPort = (s: http.Server): number => {
+      const addr = s.address();
+      if (!addr || typeof addr === 'string') throw new Error('Invalid server address');
+      return addr.port;
+    };
+
+    await new Promise<void>((resolve, reject) => {
+      server.listen(0, '127.0.0.1', () => resolve());
+      server.on('error', reject);
+    });
+    
+    const port = getPort(server);
+    const baseUrl = `http://127.0.0.1:${port}`;
+    
+    try {
+      const res = await new Promise<{ status: number }>((resolve, reject) => {
+        const req = http.get(`${baseUrl}/api/vault`, { headers: { 'x-owner-id': 'user-restricted', Connection: 'close' } }, (res) => {
+          res.resume();
+          resolve({ status: res.statusCode ?? 500 });
+        });
+        req.on('error', reject);
+      });
+      assert.strictEqual(res.status, 403);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
 });
+  });
+

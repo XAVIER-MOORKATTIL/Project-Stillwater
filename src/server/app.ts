@@ -1,6 +1,9 @@
 import http from 'node:http';
 import { Buffer } from 'node:buffer';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+
 import { VaultRepo } from '../db/vaultRepo.ts';
 import { LedgerRepo } from '../db/ledgerRepo.ts';
 import { PolicyEngine } from '../policy/engine.ts';
@@ -40,6 +43,22 @@ function sendError(res: ServerResponse, statusCode: number, message: string): vo
 function applySecurityHeaders(res: ServerResponse): void {
   res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-store');
+}
+
+const STATIC_ASSETS = new Map<string, { relativePath: string; contentType: string }>([
+  ['/', { relativePath: 'index.html', contentType: 'text/html; charset=utf-8' }],
+  ['/index.html', { relativePath: 'index.html', contentType: 'text/html; charset=utf-8' }],
+  ['/styles.css', { relativePath: 'styles.css', contentType: 'text/css; charset=utf-8' }],
+  ['/dist/main.js', { relativePath: 'dist/main.js', contentType: 'text/javascript; charset=utf-8' }],
+  ['/dist/kdf.worker.js', { relativePath: 'dist/kdf.worker.js', contentType: 'text/javascript; charset=utf-8' }],
+]);
+
+function applyAssetHeaders(res: ServerResponse): void {
+  res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Cache-Control', 'no-store');
 }
 
@@ -192,12 +211,29 @@ export function createApp(config: AppConfig) {
   const ledgerChain = new Ledger();
 
   return http.createServer(async (req, res) => {
-    applySecurityHeaders(res);
-
     try {
       const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
       const pathname = urlObj.pathname;
       const method = req.method || 'GET';
+
+      const asset = STATIC_ASSETS.get(pathname);
+      if (asset) {
+        if (method !== 'GET' && method !== 'HEAD') {
+          throw new HttpError(405, 'Method Not Allowed');
+        }
+        try {
+          // Resolve relative to CWD
+          const content = await readFile(resolve(process.cwd(), 'public', asset.relativePath));
+          applyAssetHeaders(res);
+          res.setHeader('Content-Type', asset.contentType);
+          res.end(content);
+          return;
+        } catch (e) {
+          throw new HttpError(404, 'Not Found');
+        }
+      }
+
+      applySecurityHeaders(res);
 
       const caller = resolveCaller(req);
       if (!caller.ownerId || !caller.ownerId.trim()) {
