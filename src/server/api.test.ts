@@ -196,7 +196,7 @@ test('Phase 3 Thin Zero-Trust HTTP API Integration Tests', { skip: shouldSkip ? 
     assert.strictEqual(rawJson.includes(secretMessage), false);
     assert.strictEqual(rawJson.includes(secretPassword), false);
 
-    const getRes = await httpRequest(`/api/vault/${docId}`);
+    const getRes = await httpRequest(`/api/vault/${docId}`, { headers: { 'x-owner-id': 'user-123' } });
     assert.strictEqual(getRes.status, 200);
     const getResBody = getRes.body as {
       docId: string;

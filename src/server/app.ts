@@ -4,8 +4,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
-import { VaultRepo } from '../db/vaultRepo.ts';
-import { LedgerRepo } from '../db/ledgerRepo.ts';
+import { AuthService } from '../auth/sessionAuth.ts';
+import { VaultRepo, VaultOwnershipError } from '../db/vaultRepo.ts';
+import { LedgerRepo, type ExternalSignatureInput } from '../db/ledgerRepo.ts';
 import { PolicyEngine } from '../policy/engine.ts';
 import { Ledger } from '../ledger/chain.ts';
 import type { KdfConfig } from '../vault/vault.ts';
@@ -19,10 +20,15 @@ export type AppConfig = {
   vaultRepo: VaultRepo;
   ledgerRepo: LedgerRepo;
   policyEngine: PolicyEngine;
-  resolveCaller: (req: IncomingMessage) => CallerContext;
+  authService?: AuthService;
+  resolveCaller?: (req: IncomingMessage) => CallerContext | null | Promise<CallerContext | null>;
 };
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
+const VAULT_ALLOWED_FIELDS = new Set(['docId', 'ownerId', 'kdf', 'salt', 'wrappedDek', 'kekIv', 'dataIv', 'ciphertext']);
+const VAULT_FORBIDDEN_FIELDS = ['plaintext', 'password', 'body', 'data', 'secret'];
+const AUTH_ALLOWED_FIELDS = new Set(['ownerId', 'authPassword']);
+const LEDGER_ALLOWED_FIELDS = new Set(['payload', 'signature', 'signerPublicKey', 'prevHash', 'clientPin', 'metadata']);
 
 function sendJson(res: ServerResponse, statusCode: number, data: unknown): void {
   const body = JSON.stringify(data);
@@ -55,7 +61,10 @@ const STATIC_ASSETS = new Map<string, { relativePath: string; contentType: strin
 ]);
 
 function applyAssetHeaders(res: ServerResponse): void {
-  res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+  );
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('X-Frame-Options', 'DENY');
@@ -76,15 +85,53 @@ function isPlainObject(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
 }
 
+function assertAllowedFields(body: Record<string, unknown>, allowed: Set<string>): void {
+  for (const field of Object.keys(body)) {
+    if (!allowed.has(field)) {
+      throw new HttpError(400, `Unknown or unexpected top-level field '${field}'`);
+    }
+  }
+}
+
+function assertVaultFields(body: Record<string, unknown>): void {
+  for (const field of VAULT_FORBIDDEN_FIELDS) {
+    if (field in body) {
+      throw new HttpError(400, `Forbidden plaintext field '${field}' is strictly prohibited on vault routes`);
+    }
+  }
+  assertAllowedFields(body, VAULT_ALLOWED_FIELDS);
+}
+
 function validateSafeId(val: unknown, fieldName: string): string {
   if (typeof val !== 'string' || !val.trim()) {
     throw new HttpError(400, `Missing or invalid ${fieldName}`);
   }
-  // Strict pattern check: alphanumeric, dash, underscore, dot (no path traversal or MongoDB operators)
   if (!/^[A-Za-z0-9_\-\.]+$/.test(val) || val.length > 256) {
     throw new HttpError(400, `Invalid characters or length in ${fieldName}`);
   }
   return val;
+}
+
+function validateClientPin(val: unknown): { seq: number; headHash: string } | undefined {
+  if (val === undefined) return undefined;
+  if (!isPlainObject(val)) {
+    throw new HttpError(400, 'Invalid clientPin');
+  }
+  for (const key of Object.keys(val)) {
+    if (key !== 'seq' && key !== 'headHash') {
+      throw new HttpError(400, `Unknown field '${key}' in clientPin`);
+    }
+  }
+  if (
+    typeof val.seq !== 'number' ||
+    !Number.isInteger(val.seq) ||
+    val.seq < 0 ||
+    typeof val.headHash !== 'string' ||
+    !val.headHash.trim()
+  ) {
+    throw new HttpError(400, 'Invalid clientPin: seq must be a non-negative integer and headHash must be a non-empty string');
+  }
+  return { seq: val.seq, headHash: val.headHash };
 }
 
 function validateKdfConfig(kdf: unknown): KdfConfig {
@@ -139,6 +186,7 @@ function parseBase64ToUint8(val: unknown, expectedBytes?: number, fieldName?: st
   out.set(buf);
   return out;
 }
+
 function uint8ToBase64(u8: Uint8Array): string {
   return Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength).toString('base64');
 }
@@ -149,7 +197,7 @@ async function readBodyJson(req: IncomingMessage, res: ServerResponse): Promise<
     throw new HttpError(415, 'Content-Type must be application/json');
   }
 
-  return new Promise((resolve, reject) => {
+  return new Promise((resolveBody, rejectBody) => {
     let size = 0;
     const chunks: Buffer[] = [];
     let oversizedHandled = false;
@@ -173,7 +221,7 @@ async function readBodyJson(req: IncomingMessage, res: ServerResponse): Promise<
         });
         res.end(errorBody);
         req.destroy();
-        reject(err);
+        rejectBody(err);
         return;
       }
       chunks.push(chunk);
@@ -184,31 +232,31 @@ async function readBodyJson(req: IncomingMessage, res: ServerResponse): Promise<
       try {
         const raw = Buffer.concat(chunks).toString('utf8');
         if (!raw.trim()) {
-          resolve({});
+          resolveBody({});
           return;
         }
-        const parsed = JSON.parse(raw);
+        const parsed: unknown = JSON.parse(raw);
         if (!isPlainObject(parsed)) {
           throw new Error('Payload not an object');
         }
-        resolve(parsed);
-      } catch (e) {
-        reject(new HttpError(400, 'Invalid JSON payload'));
+        resolveBody(parsed);
+      } catch {
+        rejectBody(new HttpError(400, 'Invalid JSON payload'));
       }
     });
 
     req.on('error', (err) => {
       if (!oversizedHandled) {
-        reject(err);
+        rejectBody(err);
       }
     });
   });
 }
 
-
 export function createApp(config: AppConfig) {
-  const { vaultRepo, ledgerRepo, policyEngine, resolveCaller } = config;
+  const { vaultRepo, ledgerRepo, policyEngine, resolveCaller, authService } = config;
   const ledgerChain = new Ledger();
+  const isProduction = process.env.NODE_ENV === 'production';
 
   return http.createServer(async (req, res) => {
     try {
@@ -222,24 +270,85 @@ export function createApp(config: AppConfig) {
           throw new HttpError(405, 'Method Not Allowed');
         }
         try {
-          // Resolve relative to CWD
           const content = await readFile(resolve(process.cwd(), 'public', asset.relativePath));
           applyAssetHeaders(res);
           res.setHeader('Content-Type', asset.contentType);
           res.end(content);
           return;
-        } catch (e) {
+        } catch {
           throw new HttpError(404, 'Not Found');
         }
       }
 
       applySecurityHeaders(res);
 
-      const caller = resolveCaller(req);
-      if (!caller.ownerId || !caller.ownerId.trim()) {
-        throw new HttpError(403, 'Missing or empty ownerId in caller context');
+      if (authService) {
+        if (pathname === '/api/auth/register' && method === 'POST') {
+          const body = await readBodyJson(req, res);
+          assertAllowedFields(body, AUTH_ALLOWED_FIELDS);
+          const ownerId = validateSafeId(body.ownerId, 'ownerId');
+          if (typeof body.authPassword !== 'string' || body.authPassword.length < 12) {
+            throw new HttpError(400, 'authPassword must be a string of at least 12 characters');
+          }
+          try {
+            await authService.register(ownerId, body.authPassword);
+          } catch (regErr: unknown) {
+            if (regErr instanceof Error && regErr.message === 'User already exists') {
+              throw new HttpError(409, 'Account already exists');
+            }
+            throw regErr;
+          }
+          const token = await authService.login(ownerId, body.authPassword);
+          res.setHeader('Set-Cookie', AuthService.serializeCookie(token, isProduction));
+          sendJson(res, 201, { ownerId });
+          return;
+        }
+
+        if (pathname === '/api/auth/login' && method === 'POST') {
+          const body = await readBodyJson(req, res);
+          assertAllowedFields(body, AUTH_ALLOWED_FIELDS);
+          const ownerId = validateSafeId(body.ownerId, 'ownerId');
+          if (typeof body.authPassword !== 'string' || !body.authPassword) {
+            throw new HttpError(400, 'Missing or invalid authPassword');
+          }
+          try {
+            const token = await authService.login(ownerId, body.authPassword);
+            res.setHeader('Set-Cookie', AuthService.serializeCookie(token, isProduction));
+            sendJson(res, 200, { ownerId });
+          } catch {
+            throw new HttpError(401, 'Unauthorized');
+          }
+          return;
+        }
+
+        if (pathname === '/api/auth/logout' && method === 'POST') {
+          await authService.logout(req);
+          res.setHeader('Set-Cookie', AuthService.serializeClearCookie(isProduction));
+          sendJson(res, 200, { success: true });
+          return;
+        }
+
+        if (pathname === '/api/auth/session' && method === 'GET') {
+          const sessionOwnerId = await authService.resolveSession(req);
+          if (!sessionOwnerId) {
+            throw new HttpError(401, 'Unauthorized');
+          }
+          sendJson(res, 200, { ownerId: sessionOwnerId });
+          return;
+        }
       }
-      const ownerId = caller.ownerId;
+
+      let ownerId: string | undefined;
+      if (authService) {
+        ownerId = (await authService.resolveSession(req)) ?? undefined;
+      } else if (resolveCaller) {
+        const caller = await resolveCaller(req);
+        ownerId = caller?.ownerId;
+      }
+
+      if (!ownerId || !ownerId.trim()) {
+        throw new HttpError(401, 'Unauthorized');
+      }
 
       const checkPolicy = (action: string, resource: string) => {
         const allowed = policyEngine.evaluate(action, resource);
@@ -250,29 +359,11 @@ export function createApp(config: AppConfig) {
 
       if (pathname === '/api/vault' && method === 'POST') {
         const body = await readBodyJson(req, res);
-        if (!isPlainObject(body)) {
-          throw new HttpError(400, 'Request body must be a JSON object');
-        }
-
-        const allowedFields = new Set(['docId', 'ownerId', 'kdf', 'salt', 'wrappedDek', 'kekIv', 'dataIv', 'ciphertext']);
-        for (const field of Object.keys(body)) {
-          if (!allowedFields.has(field)) {
-            throw new HttpError(400, `Unknown or unexpected top-level field '${field}'`);
-          }
-        }
-
-        const forbiddenFields = ['plaintext', 'password', 'body', 'data', 'secret'];
-        for (const f of forbiddenFields) {
-          if (f in body) {
-            throw new HttpError(400, `Forbidden plaintext field '${f}' is strictly prohibited on vault routes`);
-          }
-        }
+        assertVaultFields(body);
 
         const docId = validateSafeId(body.docId, 'docId');
-        if (body.ownerId !== undefined) {
-          if (typeof body.ownerId !== 'string' || body.ownerId !== ownerId) {
-            throw new HttpError(403, 'body.ownerId does not match caller.ownerId');
-          }
+        if (body.ownerId !== undefined && (typeof body.ownerId !== 'string' || body.ownerId !== ownerId)) {
+          throw new HttpError(403, 'body.ownerId does not match caller.ownerId');
         }
 
         checkPolicy('write', `vault:${docId}`);
@@ -284,7 +375,14 @@ export function createApp(config: AppConfig) {
         const ciphertext = parseBase64ToUint8(body.ciphertext, undefined, 'ciphertext');
         const kdf = validateKdfConfig(body.kdf);
 
-        await vaultRepo.saveVaultBlob(docId, ownerId, { salt, wrappedDek, kekIv, dataIv, ciphertext, kdf });
+        try {
+          await vaultRepo.saveVaultBlob(docId, ownerId, { salt, wrappedDek, kekIv, dataIv, ciphertext, kdf });
+        } catch (err: unknown) {
+          if (err instanceof VaultOwnershipError) {
+            throw new HttpError(409, 'Conflict: Document exists and belongs to another owner');
+          }
+          throw err;
+        }
         sendJson(res, 200, { success: true, docId });
         return;
       }
@@ -294,7 +392,7 @@ export function createApp(config: AppConfig) {
         const docId = validateSafeId(rawDocId, 'docId');
 
         checkPolicy('read', `vault:${docId}`);
-        const blob = await vaultRepo.getVaultBlob(docId);
+        const blob = await vaultRepo.getVaultBlob(docId, ownerId);
         if (!blob) {
           throw new HttpError(404, 'Vault envelope not found');
         }
@@ -316,9 +414,9 @@ export function createApp(config: AppConfig) {
       if (pathname === '/api/vault' && method === 'GET') {
         checkPolicy('read', 'vault:*');
         const envelopes = await vaultRepo.listVaultBlobs(ownerId);
-        const filtered = envelopes.filter(e => policyEngine.evaluate('read', `vault:${e.docId}`));
+        const filtered = envelopes.filter((e) => policyEngine.evaluate('read', `vault:${e.docId}`));
 
-        const formatted = filtered.map(e => ({
+        const formatted = filtered.map((e) => ({
           docId: e.docId,
           ownerId: e.ownerId,
           updatedAt: e.updatedAt,
@@ -339,32 +437,17 @@ export function createApp(config: AppConfig) {
         const docId = validateSafeId(rawDocId, 'docId');
 
         const body = await readBodyJson(req, res);
-        if (!isPlainObject(body)) {
-          throw new HttpError(400, 'Request body must be a JSON object');
-        }
+        assertVaultFields(body);
 
-        const allowedFields = new Set(['docId', 'ownerId', 'kdf', 'salt', 'wrappedDek', 'kekIv', 'dataIv', 'ciphertext']);
-        for (const field of Object.keys(body)) {
-          if (!allowedFields.has(field)) {
-            throw new HttpError(400, `Unknown or unexpected top-level field '${field}'`);
-          }
+        if (body.docId !== undefined && body.docId !== docId) {
+          throw new HttpError(400, 'body.docId does not match URL docId');
         }
-
-        const forbiddenFields = ['plaintext', 'password', 'body', 'data', 'secret'];
-        for (const f of forbiddenFields) {
-          if (f in body) {
-            throw new HttpError(400, `Forbidden plaintext field '${f}' is strictly prohibited on vault routes`);
-          }
+        if (body.ownerId !== undefined && (typeof body.ownerId !== 'string' || body.ownerId !== ownerId)) {
+          throw new HttpError(403, 'body.ownerId does not match caller.ownerId');
         }
 
         checkPolicy('write', `vault:${docId}`);
 
-        if (body.ownerId !== undefined) {
-          if (typeof body.ownerId !== 'string' || body.ownerId !== ownerId) {
-            throw new HttpError(403, 'body.ownerId does not match caller.ownerId');
-          }
-        }
-        
         const salt = parseBase64ToUint8(body.salt, undefined, 'salt');
         const wrappedDek = parseBase64ToUint8(body.wrappedDek, undefined, 'wrappedDek');
         const kekIv = parseBase64ToUint8(body.kekIv, 12, 'kekIv');
@@ -372,38 +455,31 @@ export function createApp(config: AppConfig) {
         const ciphertext = parseBase64ToUint8(body.ciphertext, undefined, 'ciphertext');
         const kdf = validateKdfConfig(body.kdf);
 
-        await vaultRepo.saveVaultBlob(docId, ownerId, { salt, wrappedDek, kekIv, dataIv, ciphertext, kdf });
+        try {
+          await vaultRepo.saveVaultBlob(docId, ownerId, { salt, wrappedDek, kekIv, dataIv, ciphertext, kdf });
+        } catch (err: unknown) {
+          if (err instanceof VaultOwnershipError) {
+            throw new HttpError(409, 'Conflict: Document exists and belongs to another owner');
+          }
+          throw err;
+        }
         sendJson(res, 200, { success: true, docId });
         return;
       }
 
       if (pathname.match(/^\/api\/ledger\/[^/]+\/events$/) && method === 'POST') {
         const parts = pathname.split('/');
-        const ledgerId = parts[3];
-        if (!ledgerId || !ledgerId.trim()) {
-          throw new HttpError(400, 'Missing ledgerId');
-        }
+        const ledgerId = validateSafeId(parts[3], 'ledgerId');
 
         const body = await readBodyJson(req, res);
-        if (!isPlainObject(body)) {
-          throw new HttpError(400, 'Request body must be a JSON object');
-        }
+        assertAllowedFields(body, LEDGER_ALLOWED_FIELDS);
 
-        const allowedFields = new Set(['payload', 'signature', 'signerPublicKey', 'prevHash', 'clientPin', 'metadata']);
-        for (const field of Object.keys(body)) {
-          if (!allowedFields.has(field)) {
-            throw new HttpError(400, `Unknown or unexpected top-level field '${field}'`);
-          }
-        }
+        const parsedClientPin = validateClientPin(body.clientPin);
 
         const payload = body.payload;
         if (payload === undefined) {
           throw new HttpError(400, 'Missing payload in ledger event');
         }
-
-        const signature = body.signature;
-        const signerPublicKeyHex = body.signerPublicKey;
-        const clientPin = body.clientPin as { seq: number; headHash: string } | undefined;
 
         const action = 'write';
         const resource = `ledger:${ledgerId}`;
@@ -411,9 +487,14 @@ export function createApp(config: AppConfig) {
 
         const metadata = { action, resource, ownerId };
 
-        if (typeof signature === 'string' && typeof signerPublicKeyHex === 'string') {
+        let externalSignature: ExternalSignatureInput | undefined;
+        if (body.signature !== undefined || body.signerPublicKey !== undefined) {
+          if (typeof body.signature !== 'string' || typeof body.signerPublicKey !== 'string') {
+            throw new HttpError(400, 'Both signature and signerPublicKey must be base64 strings when signing');
+          }
           try {
-            const pubBytes = parseBase64ToUint8(signerPublicKeyHex, undefined, 'signerPublicKey');
+            const pubBytes = parseBase64ToUint8(body.signerPublicKey, 32, 'signerPublicKey');
+            const sigBytes = parseBase64ToUint8(body.signature, 64, 'signature');
             const publicKey = await globalThis.crypto.subtle.importKey(
               'raw',
               pubBytes,
@@ -439,7 +520,6 @@ export function createApp(config: AppConfig) {
             const eventObj = { seq: sequence_num, payload, prevHash: computedPrevHash };
             const hash = await ledgerChain.calculateHash(eventObj);
 
-            const sigBytes = parseBase64ToUint8(signature, undefined, 'signature');
             const isValidSig = await globalThis.crypto.subtle.verify(
               { name: 'Ed25519' },
               publicKey,
@@ -450,21 +530,39 @@ export function createApp(config: AppConfig) {
             if (!isValidSig) {
               throw new HttpError(400, 'Invalid Ed25519 signature for ledger event');
             }
-          } catch (sigErr) {
+
+            externalSignature = {
+              signatureHex: Buffer.from(sigBytes).toString('hex'),
+              signerPublicKey: body.signerPublicKey,
+              expectedSeq: sequence_num,
+              expectedHash: hash,
+            };
+          } catch (sigErr: unknown) {
             if (sigErr instanceof HttpError) throw sigErr;
             throw new HttpError(400, `Signature verification failed: ${sigErr instanceof Error ? sigErr.message : 'Unknown'}`);
           }
         }
 
         try {
-          const doc = await ledgerRepo.append(ledgerId, payload, metadata, policyEngine, undefined, clientPin);
+          const doc = await ledgerRepo.append(
+            ledgerId,
+            payload,
+            metadata,
+            policyEngine,
+            undefined,
+            parsedClientPin,
+            externalSignature
+          );
           sendJson(res, 201, doc);
         } catch (appendErr: unknown) {
           if (appendErr instanceof Error) {
-            if (appendErr.message?.includes('Client rollback pin mismatch') || appendErr.message?.includes('duplicate sequence_num')) {
+            if (
+              appendErr.message.includes('Client rollback pin mismatch') ||
+              appendErr.message.includes('duplicate sequence_num')
+            ) {
               throw new HttpError(409, appendErr.message);
             }
-            if (appendErr.message?.includes('Policy DSL denied')) {
+            if (appendErr.message.includes('Policy DSL denied')) {
               throw new HttpError(403, appendErr.message);
             }
           }
@@ -475,10 +573,7 @@ export function createApp(config: AppConfig) {
 
       if (pathname.match(/^\/api\/ledger\/[^/]+\/events$/) && method === 'GET') {
         const parts = pathname.split('/');
-        const ledgerId = parts[3];
-        if (!ledgerId || !ledgerId.trim()) {
-          throw new HttpError(400, 'Missing ledgerId');
-        }
+        const ledgerId = validateSafeId(parts[3], 'ledgerId');
 
         checkPolicy('read', `ledger:${ledgerId}`);
         const chain = await ledgerRepo.getChain(ledgerId);
@@ -488,10 +583,7 @@ export function createApp(config: AppConfig) {
 
       if (pathname.match(/^\/api\/ledger\/[^/]+\/head$/) && method === 'GET') {
         const parts = pathname.split('/');
-        const ledgerId = parts[3];
-        if (!ledgerId || !ledgerId.trim()) {
-          throw new HttpError(400, 'Missing ledgerId');
-        }
+        const ledgerId = validateSafeId(parts[3], 'ledgerId');
 
         checkPolicy('read', `ledger:${ledgerId}`);
         const chain = await ledgerRepo.getChain(ledgerId);
@@ -518,9 +610,14 @@ export function createApp(config: AppConfig) {
 
       throw new HttpError(404, 'Not Found');
     } catch (err: unknown) {
-      const statusCode = (err instanceof HttpError) ? err.statusCode : 500;
-      let message = (err instanceof Error) ? err.message : 'Internal Server Error';
-      if (message.includes('MONGODB_URI') || message.includes('mongodb://') || message.includes('mongodb+srv://') || message.includes('at ')) {
+      const statusCode = err instanceof HttpError ? err.statusCode : 500;
+      let message = err instanceof Error ? err.message : 'Internal Server Error';
+      if (
+        message.includes('MONGODB_URI') ||
+        message.includes('mongodb://') ||
+        message.includes('mongodb+srv://') ||
+        message.includes('at ')
+      ) {
         message = 'Internal Server Error';
       }
       if (!res.headersSent) {
@@ -529,5 +626,3 @@ export function createApp(config: AppConfig) {
     }
   });
 }
-
-
